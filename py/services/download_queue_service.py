@@ -6,11 +6,30 @@ import logging
 import os
 import sqlite3
 import time
-from typing import Any, Optional
+from typing import Any, List, Optional
 
+from ..utils.cache_db import closing_connection
 from ..utils.cache_paths import get_cache_base_dir
 
 logger = logging.getLogger(__name__)
+
+
+def _file_id_expr(table_prefix: str = "") -> str:
+    """SQL expression extracting the CivitAI file id from ``file_params``.
+
+    ``json_valid`` guards against NULL and legacy/unparseable values,
+    yielding NULL for rows without a file identity; NULL keys group
+    together so such rows keep the old version-level dedup behavior.
+    ``table_prefix`` disambiguates the column in correlated subqueries.
+    """
+    return (
+        f"CASE WHEN json_valid({table_prefix}file_params) "
+        f"THEN json_extract({table_prefix}file_params, '$.id') END"
+    )
+
+
+# Shared single-table form used by the history/queue dedup queries (#1058).
+_FILE_ID_SQL = _file_id_expr()
 
 
 def _resolve_database_path() -> str:
@@ -64,6 +83,7 @@ class DownloadQueueService:
             model_name TEXT NOT NULL DEFAULT '',
             version_name TEXT DEFAULT '',
             thumbnail_url TEXT DEFAULT '',
+            file_params TEXT,
             status TEXT NOT NULL,
             error TEXT,
             file_path TEXT,
@@ -117,8 +137,20 @@ class DownloadQueueService:
     def _initialize_schema(self) -> None:
         if self._schema_initialized:
             return
-        with self._connect() as conn:
+        with closing_connection(self._connect()) as conn:
             conn.executescript(self._SCHEMA_TABLES)
+
+            # Databases created by older versions lack
+            # download_history.file_params; add it so retry-from-history can
+            # restore the originally selected file (#1058).
+            history_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(download_history)")
+            }
+            if "file_params" not in history_columns:
+                conn.execute(
+                    "ALTER TABLE download_history ADD COLUMN file_params TEXT"
+                )
 
             # Creating the unique index on download_history.download_id can
             # fail if pre-existing rows have duplicate values (e.g. from a
@@ -184,12 +216,14 @@ class DownloadQueueService:
         thumbnail_url: str = "",
         source: Optional[str] = None,
         file_params: Optional[dict[str, Any]] = None,
+        deduplicate: bool = True,
     ) -> dict[str, Any]:
         """Insert a new download into the queue.
 
-        Returns the inserted row as a dict (or an empty dict if the
-        download_id already exists in the queue or has a terminal
-        record in history).
+        Returns the inserted row, an existing row marked with ``duplicate``,
+        or an empty dict when the download_id has a terminal history record.
+        Missing version/file ids overlap conservatively so legacy rows cannot
+        bypass dedup; two concrete, different file ids remain independent.
         """
         now = time.time()
         file_params_json = json.dumps(file_params) if file_params is not None else None
@@ -204,6 +238,40 @@ class DownloadQueueService:
             ).fetchone()
             if history_row is not None:
                 return {}
+
+            existing_id = conn.execute(
+                "SELECT * FROM download_queue WHERE download_id = ?",
+                (download_id,),
+            ).fetchone()
+            if existing_id is not None:
+                return {**dict(existing_id), "duplicate": True}
+
+            if deduplicate and model_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM download_queue WHERE model_id = ?",
+                    (model_id,),
+                ).fetchall()
+                new_file_id = (file_params or {}).get("id") or (file_params or {}).get("fileId")
+                for existing in rows:
+                    existing_version_id = existing["model_version_id"]
+                    existing_params = existing["file_params"]
+                    try:
+                        parsed_params = json.loads(existing_params) if existing_params else {}
+                    except (TypeError, json.JSONDecodeError):
+                        parsed_params = {}
+                    existing_file_id = parsed_params.get("id") or parsed_params.get("fileId")
+                    version_overlap = (
+                        model_version_id is None
+                        or existing_version_id is None
+                        or str(model_version_id) == str(existing_version_id)
+                    )
+                    file_overlap = (
+                        new_file_id is None
+                        or existing_file_id is None
+                        or str(new_file_id) == str(existing_file_id)
+                    )
+                    if version_overlap and file_overlap:
+                        return {**dict(existing), "duplicate": True}
 
             conn.execute(
                 """
@@ -241,15 +309,6 @@ class DownloadQueueService:
                 "SELECT * FROM download_queue ORDER BY priority DESC, added_at ASC"
             ).fetchall()
         return [dict(row) for row in rows]
-
-    async def get_queued_count(self) -> int:
-        """Return the number of items with status ``'queued'``."""
-        async with self._lock:
-            conn = self._get_conn()
-            row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM download_queue WHERE status = 'queued'"
-            ).fetchone()
-        return row["cnt"] if row else 0
 
     async def update_status(
         self,
@@ -368,23 +427,31 @@ class DownloadQueueService:
             conn.commit()
         return True
 
-    async def clear_queue(self, status_filter: Optional[str] = None) -> int:
+    async def clear_queue(self, status_filter: Optional[str] = None) -> List[str]:
         """Remove items from the queue.
 
         When *status_filter* is provided only items with that status are
-        deleted.  Returns the number of deleted rows.
+        deleted.  Returns the ``download_id`` values of the deleted rows so
+        callers can also tear down any in-memory tracking for them.
         """
         async with self._lock:
             conn = self._get_conn()
             if status_filter is not None:
-                cursor = conn.execute(
+                rows = conn.execute(
+                    "SELECT download_id FROM download_queue WHERE status = ?",
+                    (status_filter,),
+                ).fetchall()
+                conn.execute(
                     "DELETE FROM download_queue WHERE status = ?",
                     (status_filter,),
                 )
             else:
-                cursor = conn.execute("DELETE FROM download_queue")
+                rows = conn.execute(
+                    "SELECT download_id FROM download_queue"
+                ).fetchall()
+                conn.execute("DELETE FROM download_queue")
             conn.commit()
-        return cursor.rowcount
+        return [row["download_id"] for row in rows]
 
     async def complete_download(
         self,
@@ -418,6 +485,12 @@ class DownloadQueueService:
                 return None
 
             now = completed_at if completed_at is not None else time.time()
+            # Guard against legacy databases whose download_queue table
+            # predates the file_params column.
+            queue_columns = set(row.keys())
+            file_params_json = (
+                row["file_params"] if "file_params" in queue_columns else None
+            )
             conn.execute(
                 "DELETE FROM download_queue WHERE download_id = ?",
                 (download_id,),
@@ -426,9 +499,9 @@ class DownloadQueueService:
                 """
                 INSERT OR IGNORE INTO download_history (
                     download_id, model_id, model_version_id, model_name,
-                    version_name, thumbnail_url, status, error, file_path,
-                    bytes_downloaded, total_bytes, completed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    version_name, thumbnail_url, file_params, status, error,
+                    file_path, bytes_downloaded, total_bytes, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["download_id"],
@@ -437,6 +510,7 @@ class DownloadQueueService:
                     row["model_name"],
                     row["version_name"],
                     row["thumbnail_url"],
+                    file_params_json,
                     status,
                     error,
                     file_path,
@@ -447,43 +521,6 @@ class DownloadQueueService:
             )
             conn.commit()
         return dict(row)
-
-    async def pop_next_download(self) -> Optional[dict[str, Any]]:
-        """Atomically fetch and mark the next queued item as ``downloading``.
-
-        The item with the highest priority (and earliest ``added_at``
-        among ties) whose status is ``'queued'`` is selected, set to
-        ``'downloading'``, and returned as a dict.  Returns ``None`` if
-        the queue is empty.
-        """
-        async with self._lock:
-            conn = self._get_conn()
-            row = conn.execute(
-                """
-                SELECT * FROM download_queue
-                WHERE status = 'queued'
-                ORDER BY priority DESC, added_at ASC
-                LIMIT 1
-                """
-            ).fetchone()
-            if row is None:
-                return None
-
-            download_id = row["download_id"]
-            now = time.time()
-            conn.execute(
-                "UPDATE download_queue SET status = 'downloading', "
-                "started_at = COALESCE(started_at, ?) "
-                "WHERE download_id = ?",
-                (now, download_id),
-            )
-            conn.commit()
-            updated = conn.execute(
-                "SELECT * FROM download_queue WHERE download_id = ?",
-                (download_id,),
-            ).fetchone()
-
-        return dict(updated) if updated else None
 
     # ------------------------------------------------------------------
     # History methods
@@ -503,6 +540,7 @@ class DownloadQueueService:
         bytes_downloaded: int = 0,
         total_bytes: Optional[int] = None,
         is_already_exists: int = 0,
+        file_params: Optional[dict[str, Any]] = None,
     ) -> int:
         """Insert a record into the download history.
 
@@ -510,6 +548,7 @@ class DownloadQueueService:
         inserted row.
         """
         now = time.time()
+        file_params_json = json.dumps(file_params) if file_params is not None else None
 
         async with self._lock:
             conn = self._get_conn()
@@ -517,9 +556,10 @@ class DownloadQueueService:
                 """
                 INSERT INTO download_history (
                     download_id, model_id, model_version_id, model_name,
-                    version_name, thumbnail_url, status, error, file_path,
-                    bytes_downloaded, total_bytes, completed_at, is_already_exists
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    version_name, thumbnail_url, file_params, status, error,
+                    file_path, bytes_downloaded, total_bytes, completed_at,
+                    is_already_exists
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     download_id,
@@ -528,6 +568,7 @@ class DownloadQueueService:
                     model_name,
                     version_name,
                     thumbnail_url,
+                    file_params_json,
                     status,
                     error,
                     file_path,
@@ -639,21 +680,6 @@ class DownloadQueueService:
             conn.commit()
         return cursor.rowcount
 
-    async def get_history_count(self, status_filter: Optional[str] = None) -> int:
-        """Return the number of history entries, optionally filtered by status."""
-        async with self._lock:
-            conn = self._get_conn()
-            if status_filter is not None:
-                row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM download_history WHERE status = ?",
-                    (status_filter,),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM download_history"
-                ).fetchone()
-        return row["cnt"] if row else 0
-
     # ------------------------------------------------------------------
     # Retry
     # ------------------------------------------------------------------
@@ -702,7 +728,7 @@ class DownloadQueueService:
                     download_id, model_id, model_version_id, model_name,
                     version_name, thumbnail_url, source, file_params,
                     status, priority, added_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'queued', 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)
                 """,
                 (
                     new_id,
@@ -712,6 +738,7 @@ class DownloadQueueService:
                     row["version_name"],
                     row["thumbnail_url"],
                     "retry",
+                    row["file_params"],
                     now,
                 ),
             )
@@ -755,7 +782,7 @@ class DownloadQueueService:
                         download_id, model_id, model_version_id, model_name,
                         version_name, thumbnail_url, source, file_params,
                         status, priority, added_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'queued', 0, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)
                     """,
                     (
                         new_id,
@@ -765,6 +792,7 @@ class DownloadQueueService:
                         row["version_name"],
                         row["thumbnail_url"],
                         "retry",
+                        row["file_params"],
                         now,
                     ),
                 )
@@ -840,33 +868,44 @@ class DownloadQueueService:
         async with self._lock:
             conn = self._get_conn()
 
-            # 1. History: for each (model_id, model_version_id, status) triplet
-            #    keep only the row with the highest id (most recently inserted).
-            conn.execute("""
+            # 1. History: for each (model_id, model_version_id, file_id,
+            #    status) group keep only the row with the highest id (most
+            #    recently inserted). file_id comes from file_params (#1058)
+            #    so distinct files of the same version never collapse.
+            conn.execute(f"""
                 DELETE FROM download_history
                 WHERE id NOT IN (
                     SELECT MAX(id)
                     FROM download_history
-                    GROUP BY model_id, model_version_id, status
+                    GROUP BY model_id, model_version_id, status,
+                             {_FILE_ID_SQL}
                 )
             """)
             result["removed_history"] = conn.execute(
                 "SELECT changes()"
             ).fetchone()[0]
 
-            # 2. Cross-status dedup: for each (model_id, model_version_id),
-            #    keep only the entry with the highest-priority terminal status.
+            # 2. Cross-status dedup: for each (model_id, model_version_id,
+            #    file_id), keep only the entry with the highest-priority
+            #    terminal status.
             #    Priority: completed (3) > failed (2) > canceled (1).
-            #    This prevents the same model version from having both a
-            #    'failed' and a 'canceled' entry (or a 'completed' alongside
-            #    either) after the bug-created duplicates are removed.
-            conn.execute("""
+            #    This prevents the same file of a model version from having
+            #    both a 'failed' and a 'canceled' entry (or a 'completed'
+            #    alongside either) after the bug-created duplicates are
+            #    removed. ``IS`` matches NULL file ids against each other so
+            #    rows without file identity keep the old behavior.
+            conn.execute(f"""
                 DELETE FROM download_history
                 WHERE id NOT IN (
                     SELECT dh.id
-                    FROM download_history dh
+                    FROM (
+                        SELECT id, model_id, model_version_id, status,
+                               {_FILE_ID_SQL} AS file_id
+                        FROM download_history
+                    ) dh
                     INNER JOIN (
                         SELECT model_id, model_version_id,
+                               {_FILE_ID_SQL} AS file_id,
                                MAX(CASE status
                                    WHEN 'completed' THEN 3
                                    WHEN 'failed' THEN 2
@@ -874,17 +913,18 @@ class DownloadQueueService:
                                    ELSE 0
                                END) AS best_prio
                         FROM download_history
-                        GROUP BY model_id, model_version_id
+                        GROUP BY model_id, model_version_id, {_FILE_ID_SQL}
                     ) best
                     ON dh.model_id = best.model_id
                    AND dh.model_version_id = best.model_version_id
+                   AND dh.file_id IS best.file_id
                    AND CASE dh.status
                            WHEN 'completed' THEN 3
                            WHEN 'failed' THEN 2
                            WHEN 'canceled' THEN 1
                            ELSE 0
                        END = best.best_prio
-                    GROUP BY dh.model_id, dh.model_version_id
+                    GROUP BY dh.model_id, dh.model_version_id, dh.file_id
                     HAVING dh.id = MAX(dh.id)
                 )
             """)
@@ -892,15 +932,17 @@ class DownloadQueueService:
                 "SELECT changes()"
             ).fetchone()[0]
 
-            # 3. Queue: for each (model_id, model_version_id) keep only the
-            #    row with the latest added_at (most recently enqueued).
-            conn.execute("""
+            # 3. Queue: for each (model_id, model_version_id, file_id) keep
+            #    only the row with the latest added_at (most recently
+            #    enqueued). file_id comes from file_params (#1058) so
+            #    distinct files of the same version never collapse.
+            conn.execute(f"""
                 DELETE FROM download_queue
                 WHERE rowid NOT IN (
                     SELECT MAX(rowid)
                     FROM download_queue
                     WHERE status IN ('queued', 'downloading', 'paused', 'waiting')
-                    GROUP BY model_id, model_version_id
+                    GROUP BY model_id, model_version_id, {_FILE_ID_SQL}
                 )
                 AND status IN ('queued', 'downloading', 'paused', 'waiting')
             """)
@@ -912,15 +954,24 @@ class DownloadQueueService:
             #    (source='retry') but whose model version already has a
             #    terminal history entry. These are artifacts of the buggy
             #    retry cycle that were never cleaned up.
-            conn.execute("""
+            #    The comparison is file-scoped (#1058): a retry for file A of
+            #    a version must survive when a *different* file B of the same
+            #    version has a failed/canceled history row. ``IS`` gives the
+            #    null-safe comparison legacy rows without a file identity
+            #    need to keep the old version-level behavior.
+            conn.execute(f"""
                 DELETE FROM download_queue
                 WHERE source = 'retry'
-                AND (model_id, model_version_id) IN (
-                    SELECT model_id, model_version_id
-                    FROM download_history
-                    WHERE status IN ('failed', 'canceled')
-                )
                 AND status IN ('queued', 'waiting')
+                AND EXISTS (
+                    SELECT 1
+                    FROM download_history dh
+                    WHERE dh.status IN ('failed', 'canceled')
+                    AND dh.model_id IS download_queue.model_id
+                    AND dh.model_version_id IS download_queue.model_version_id
+                    AND {_file_id_expr("dh.")}
+                        IS {_file_id_expr("download_queue.")}
+                )
             """)
             result["removed_orphan_queue"] = conn.execute(
                 "SELECT changes()"

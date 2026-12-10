@@ -11,12 +11,27 @@ import { refreshVirtualScroll, recreateVirtualScroll } from './utils/infiniteScr
 import { refreshRecipes, RecipeSidebarApiClient } from './api/recipeApi.js';
 import { sidebarManager } from './components/SidebarManager.js';
 import { initSortDropdown, applySortToSelect, randomizeSortValue } from './components/controls/SortDropdown.js';
+import { registerActionShortcuts } from './components/controls/ActionShortcuts.js';
 
 class RecipePageControls {
     constructor() {
         this.pageType = 'recipes';
         this.pageState = getCurrentPageState();
         this.sidebarApiClient = new RecipeSidebarApiClient();
+
+        // The recipes page renders the shared controls partial (with its R
+        // keycap) but does not extend PageControls, so the actions toolbar
+        // shortcuts have to be registered explicitly here.
+        this.registerKeyboardShortcuts();
+    }
+
+    /**
+     * Register keyboard shortcuts for the actions toolbar.
+     * Only R (refresh) is wired on recipes: the page has no download button,
+     * and the shared handler skips missing buttons on its own.
+     */
+    registerKeyboardShortcuts() {
+        registerActionShortcuts();
     }
 
     async resetAndReload() {
@@ -91,6 +106,36 @@ class RecipeManager {
 
         // Initialize common page features
         appCore.initializePageFeatures();
+
+        // Deep link from the canvas picker: /loras/recipes#recipe=<id>
+        this._openRecipeFromHash();
+        if (!this._hashListenerAdded) {
+            this._hashListenerAdded = true;
+            window.addEventListener('hashchange', () => this._openRecipeFromHash());
+        }
+    }
+
+    _recipeIdFromHash() {
+        const hash = window.location.hash.startsWith('#')
+            ? window.location.hash.slice(1)
+            : '';
+        if (!hash) return '';
+        return new URLSearchParams(hash).get('recipe') || '';
+    }
+
+    async _openRecipeFromHash() {
+        const recipeId = this._recipeIdFromHash();
+        if (!recipeId || recipeId === this._openedRecipeHash) return;
+        try {
+            const response = await fetch(`/api/lm/recipe/${encodeURIComponent(recipeId)}`);
+            if (!response.ok) return;
+            const recipe = await response.json();
+            if (!recipe?.id) return;
+            this._openedRecipeHash = recipeId;
+            this.showRecipeDetails(recipe);
+        } catch (error) {
+            console.error('Failed to open recipe from the URL hash:', error);
+        }
     }
 
     async _initSidebar() {
@@ -417,6 +462,10 @@ class RecipeManager {
 
     // Duplicate detection and management methods
     async findDuplicateRecipes() {
+        if (this.duplicatesManager.inDuplicateMode) {
+            await this.duplicatesManager.exitDuplicateMode();
+            return false;
+        }
         return await this.duplicatesManager.findDuplicates();
     }
 

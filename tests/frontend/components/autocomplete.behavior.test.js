@@ -6,15 +6,21 @@ const {
   CARET_HELPER_MODULE,
   PREVIEW_COMPONENT_MODULE,
   AUTOCOMPLETE_MODULE,
+  WILDCARD_CANVAS_API_MODULE,
+  WILDCARD_QUICK_PANEL_MODULE,
 } = vi.hoisted(() => ({
   API_MODULE: new URL('../../../scripts/api.js', import.meta.url).pathname,
   APP_MODULE: new URL('../../../scripts/app.js', import.meta.url).pathname,
   CARET_HELPER_MODULE: new URL('../../../web/comfyui/textarea_caret_helper.js', import.meta.url).pathname,
   PREVIEW_COMPONENT_MODULE: new URL('../../../web/comfyui/preview_tooltip.js', import.meta.url).pathname,
   AUTOCOMPLETE_MODULE: new URL('../../../web/comfyui/autocomplete.js', import.meta.url).pathname,
+  WILDCARD_CANVAS_API_MODULE: new URL('../../../web/comfyui/wildcard_canvas_api.js', import.meta.url).pathname,
+  WILDCARD_QUICK_PANEL_MODULE: new URL('../../../web/comfyui/wildcard_quick_panel.js', import.meta.url).pathname,
 }));
 
 const fetchApiMock = vi.fn();
+const openWildcardManagerMock = vi.fn();
+const openWildcardQuickPanelMock = vi.fn();
 const settingGetMock = vi.fn();
 const settingSetMock = vi.fn();
 const caretHelperInstance = {
@@ -57,12 +63,22 @@ vi.mock(PREVIEW_COMPONENT_MODULE, () => ({
   PreviewTooltip: vi.fn(() => previewTooltipMock),
 }));
 
+vi.mock(WILDCARD_CANVAS_API_MODULE, () => ({
+  openWildcardManager: openWildcardManagerMock,
+}));
+
+vi.mock(WILDCARD_QUICK_PANEL_MODULE, () => ({
+  openWildcardQuickPanel: openWildcardQuickPanelMock,
+}));
+
 describe('AutoComplete widget interactions', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
     document.head.querySelectorAll('style').forEach((styleEl) => styleEl.remove());
     Element.prototype.scrollIntoView = vi.fn();
     fetchApiMock.mockReset();
+    openWildcardManagerMock.mockReset();
+    openWildcardQuickPanelMock.mockReset();
     settingGetMock.mockReset();
     settingSetMock.mockReset();
     settingGetMock.mockImplementation((key) => {
@@ -1212,6 +1228,7 @@ describe('AutoComplete widget interactions', () => {
       json: () => Promise.resolve({
         success: true,
         words: ['animals/cat'],
+        entries: [{ key: 'animals/cat', values_count: 1234 }],
         meta: {
           has_wildcards: true,
           wildcards_dir: '/tmp/settings/wildcards',
@@ -1243,6 +1260,41 @@ describe('AutoComplete widget interactions', () => {
     expect(fetchApiMock).toHaveBeenCalledWith('/lm/wildcards/search?search=cat&limit=100');
     expect(autoComplete.searchType).toBe('wildcards');
     expect(autoComplete.items).toEqual(['animals/cat']);
+    const count = autoComplete.dropdown.querySelector('.lm-autocomplete-count');
+    expect(count.textContent).toBe('1.2K');
+    expect(count.title).toBe(`${(1234).toLocaleString()} values`);
+    expect(count.getAttribute('aria-label')).toBe(count.title);
+  });
+
+  it('formats wildcard value counts and hides counts when metadata is unavailable', async () => {
+    const input = document.createElement('textarea');
+    document.body.append(input);
+
+    const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+    const autoComplete = new AutoComplete(input, 'prompt', {
+      showPreview: false,
+      minChars: 1,
+    });
+    autoComplete.searchType = 'wildcards';
+    autoComplete.items = ['small', 'single', 'thousand', 'million', 'empty', 'unknown'];
+    autoComplete.wildcardValueCounts = new Map([
+      ['small', 999],
+      ['single', 1],
+      ['thousand', 1000],
+      ['million', 1000000],
+      ['empty', 0],
+    ]);
+
+    autoComplete.render();
+
+    const rows = autoComplete.dropdown.querySelectorAll('.comfy-autocomplete-item');
+    expect(rows[0].querySelector('.lm-autocomplete-count').textContent).toBe('999');
+    expect(rows[1].querySelector('.lm-autocomplete-count').textContent).toBe('1');
+    expect(rows[1].querySelector('.lm-autocomplete-count').title).toBe('1 value');
+    expect(rows[2].querySelector('.lm-autocomplete-count').textContent).toBe('1K');
+    expect(rows[3].querySelector('.lm-autocomplete-count').textContent).toBe('1M');
+    expect(rows[4].querySelector('.lm-autocomplete-count').textContent).toBe('0');
+    expect(rows[5].querySelector('.lm-autocomplete-count')).toBeNull();
   });
 
   it('shows wildcard onboarding when /wildcard is used before any files exist', async () => {
@@ -1282,36 +1334,41 @@ describe('AutoComplete widget interactions', () => {
     expect(autoComplete.isVisible).toBe(true);
     expect(autoComplete.items).toHaveLength(1);
     expect(autoComplete.items[0].type).toBe('wildcard_empty_state');
-    expect(autoComplete.dropdown.textContent).toContain('No wildcards found yet');
-    expect(autoComplete.dropdown.textContent).toContain('/tmp/settings/wildcards');
-    expect(autoComplete.dropdown.textContent).toContain('.txt, .yaml, .yml, .json');
+    expect(autoComplete.dropdown.textContent).toContain('No wildcards yet');
+    expect(autoComplete.dropdown.textContent).toContain('Download or import a wildcard collection');
+    expect(autoComplete.dropdown.textContent).toContain('/wildcard');
+    expect(autoComplete.dropdown.textContent).toContain('__animals/cat__');
+
+    const manualToggle = autoComplete.dropdown.querySelector('[data-action="toggle-manual-wildcards"]');
+    const manualDetails = autoComplete.dropdown.querySelector('.lm-autocomplete-manual-details');
+    expect(manualDetails.hidden).toBe(true);
+    expect(manualToggle.getAttribute('aria-expanded')).toBe('false');
+    manualToggle.click();
+    expect(manualDetails.hidden).toBe(false);
+    expect(manualToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(manualDetails.textContent).toContain('/tmp/settings/wildcards');
+    expect(manualDetails.textContent).toContain('.txt, .yaml, .yml, .json');
+    expect(manualDetails.textContent).toContain('Manual files are available without activation');
+
+    autoComplete.dropdown.querySelector('[data-action="open-wildcards-manager"]').click();
+    await Promise.resolve();
+    expect(openWildcardManagerMock).toHaveBeenCalledTimes(1);
+    expect(autoComplete.isVisible).toBe(false);
   });
 
-  it('shows wildcard onboarding when only the /wildcard command is entered', async () => {
+  it.each(['/wildcard', '/wildcard '])('waits for a search term after %j is entered', async (value) => {
     vi.useFakeTimers();
 
-    fetchApiMock.mockResolvedValue({
-      json: () => Promise.resolve({
-        success: true,
-        words: [],
-        meta: {
-          has_wildcards: false,
-          wildcards_dir: '/tmp/settings/wildcards',
-          supported_formats: ['.txt', '.yaml', '.yml', '.json'],
-        },
-      }),
-    });
-
-    caretHelperInstance.getBeforeCursor.mockReturnValue('/wildcard ');
+    caretHelperInstance.getBeforeCursor.mockReturnValue(value);
     caretHelperInstance.getCursorOffset.mockReturnValue({ left: 15, top: 25 });
 
     const input = document.createElement('textarea');
-    input.value = '/wildcard ';
+    input.value = value;
     input.selectionStart = input.value.length;
     document.body.append(input);
 
     const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
-    const autoComplete = new AutoComplete(input,'prompt', {
+    const autoComplete = new AutoComplete(input, 'prompt', {
       debounceDelay: 0,
       showPreview: false,
       minChars: 1,
@@ -1321,11 +1378,58 @@ describe('AutoComplete widget interactions', () => {
     await vi.runAllTimersAsync();
     await Promise.resolve();
 
-    expect(fetchApiMock).toHaveBeenCalledWith('/lm/wildcards/search?search=&limit=100');
-    expect(autoComplete.isVisible).toBe(true);
-    expect(autoComplete.items).toHaveLength(1);
-    expect(autoComplete.items[0].type).toBe('wildcard_empty_state');
-    expect(autoComplete.dropdown.textContent).toContain('No wildcards found yet');
+    expect(fetchApiMock).not.toHaveBeenCalled();
+    expect(autoComplete.isVisible).toBe(false);
+    expect(autoComplete.items).toHaveLength(0);
+    expect(autoComplete.dropdown.textContent).not.toContain('No wildcard');
+  });
+
+  it('offers activation after a search when the library has inactive wildcard resources', async () => {
+    vi.useFakeTimers();
+
+    fetchApiMock.mockResolvedValue({
+      json: () => Promise.resolve({
+        success: true,
+        words: [],
+        meta: {
+          has_wildcards: false,
+          wildcards_dir: '/tmp/settings/wildcards',
+          supported_formats: ['.txt'],
+          library_resource_count: 6,
+          active_resource_count: 0,
+        },
+      }),
+    });
+
+    caretHelperInstance.getBeforeCursor.mockReturnValue('/wildcard a');
+    const input = document.createElement('textarea');
+    input.value = '/wildcard a';
+    input.selectionStart = input.value.length;
+    document.body.append(input);
+
+    const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+    const autoComplete = new AutoComplete(input, 'prompt', {
+      debounceDelay: 0,
+      showPreview: false,
+      minChars: 1,
+    });
+
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.runAllTimersAsync();
+    await Promise.resolve();
+
+    expect(fetchApiMock).toHaveBeenCalledWith('/lm/wildcards/search?search=a&limit=100');
+    expect(autoComplete.dropdown.textContent).toContain('No active wildcards');
+    expect(autoComplete.dropdown.textContent).toContain('You have 6 wildcard collections');
+    expect(autoComplete.dropdown.textContent).toContain('Activation applies globally to all workflows');
+    const browseButton = autoComplete.dropdown.querySelector('[data-action="browse-activate-wildcards"]');
+    expect(browseButton.textContent).toBe('Browse & Activate');
+    expect(autoComplete.dropdown.querySelector('[data-action="open-wildcards-manager"]').textContent).toBe('Open Manager');
+
+    browseButton.click();
+    await Promise.resolve();
+    expect(openWildcardQuickPanelMock).toHaveBeenCalledTimes(1);
+    expect(autoComplete.isVisible).toBe(false);
   });
 
   it('shows a lightweight no-match state when wildcard files exist but search misses', async () => {
@@ -1365,7 +1469,14 @@ describe('AutoComplete widget interactions', () => {
     expect(autoComplete.items).toHaveLength(1);
     expect(autoComplete.items[0].type).toBe('wildcard_no_matches');
     expect(autoComplete.dropdown.textContent).toContain('No wildcard matches');
-    expect(autoComplete.dropdown.textContent).not.toContain('Open wildcards folder');
+    expect(autoComplete.dropdown.textContent).toContain('No wildcard keys match "dragon"');
+    expect(autoComplete.dropdown.textContent).not.toContain('Use manual files instead');
+    const browseButton = autoComplete.dropdown.querySelector('[data-action="browse-wildcards"]');
+    expect(browseButton.textContent).toContain('Browse Wildcards');
+    browseButton.click();
+    await Promise.resolve();
+    expect(openWildcardQuickPanelMock).toHaveBeenCalledTimes(1);
+    expect(autoComplete.isVisible).toBe(false);
   });
 
   it('inserts wildcard references when accepting a /wildcard result', async () => {
@@ -1789,7 +1900,7 @@ describe('AutoComplete widget interactions', () => {
     expect(settingSetMock).toHaveBeenCalledWith('loramanager.lora_active_filters_autocomplete', true);
   });
 
-  it('appends active filter params to loras autocomplete requests when enabled', async () => {
+  it('sends only the use_active_filters flag when enabled (filters resolved server-side)', async () => {
     vi.useFakeTimers();
 
     settingGetMock.mockImplementation((key) => {
@@ -1799,12 +1910,11 @@ describe('AutoComplete widget interactions', () => {
       return undefined;
     });
 
+    // Stored manager-page filters must NOT leak into the request URL; the
+    // backend injects them from its server-side store.
     localStorage.setItem('lora_manager_loras_filters', JSON.stringify({
       baseModel: ['SD 1.5'],
-      tags: { anime: 'include', nsfw: 'exclude', __no_tags__: 'exclude' },
-      autoTags: { I2V: 'include' },
-      modelTypes: ['standard'],
-      tagLogic: 'all',
+      tags: { anime: 'include', nsfw: 'exclude' },
       license: { noCredit: 'include', allowSelling: 'exclude' },
     }));
     localStorage.setItem('lora_manager_loras_activeFolder', 'MyLoras');
@@ -1830,19 +1940,7 @@ describe('AutoComplete widget interactions', () => {
     await Promise.resolve();
 
     const calledUrl = fetchApiMock.mock.calls[0][0];
-    expect(calledUrl).toContain('/lm/loras/relative-paths?search=example&limit=100');
-    expect(calledUrl).toContain('folder=MyLoras');
-    expect(calledUrl).toContain('recursive=true');
-    expect(calledUrl).toContain('tag_include=anime');
-    expect(calledUrl).toContain('tag_exclude=nsfw');
-    expect(calledUrl).toContain('tag_exclude=__no_tags__');
-    expect(calledUrl).toContain('auto_tag_include=I2V');
-    expect(calledUrl).toContain('tag_logic=all');
-    expect(calledUrl).toContain('credit_required=false');
-    expect(calledUrl).toContain('allow_selling_generated_content=false');
-    const parsed = new URL(calledUrl, 'https://example.com');
-    expect(parsed.searchParams.get('base_model')).toBe('SD 1.5');
-    expect(parsed.searchParams.get('model_type')).toBe('standard');
+    expect(calledUrl).toBe('/lm/loras/relative-paths?search=example&limit=100&use_active_filters=true');
   });
 
   it('keeps the default loras autocomplete URL when active-filters mode is off', async () => {
@@ -1870,10 +1968,12 @@ describe('AutoComplete widget interactions', () => {
     expect(fetchApiMock).toHaveBeenCalledWith('/lm/loras/relative-paths?search=example&limit=100');
   });
 
-  it('sends the filter-pipeline signal even when no filters are stored', async () => {
+  it('sends the filter-pipeline flag even when no filters are stored', async () => {
     // Regression: with filter mode on but no folder/filters stored, the request
-    // carried no params, so the backend skipped the filter pipeline and global
-    // settings like show_only_sfw diverged from the list endpoint.
+    // carried no signal, so the backend skipped the filter pipeline and global
+    // settings like show_only_sfw diverged from the list endpoint. The flag
+    // makes the backend run the pipeline (injecting nothing when its store
+    // is empty).
     vi.useFakeTimers();
 
     settingGetMock.mockImplementation((key) => {
@@ -1907,10 +2007,13 @@ describe('AutoComplete widget interactions', () => {
     await Promise.resolve();
 
     const calledUrl = fetchApiMock.mock.calls[0][0];
-    expect(calledUrl).toContain('recursive=true');
+    expect(calledUrl).toContain('use_active_filters=true');
   });
 
-  it('omits folder param when active folder is root and recursion is enabled', async () => {
+  it('leaves folder params to the backend when active folder is root with recursion enabled', async () => {
+    // The root-folder/recursion semantics now live server-side (see
+    // active_filters_store.active_filters_to_query_kwargs); the client only
+    // sends the flag.
     vi.useFakeTimers();
 
     settingGetMock.mockImplementation((key) => {
@@ -1948,10 +2051,12 @@ describe('AutoComplete widget interactions', () => {
 
     const calledUrl = fetchApiMock.mock.calls[0][0];
     expect(calledUrl).not.toContain('folder=');
-    expect(calledUrl).toContain('recursive=true');
+    expect(calledUrl).toContain('use_active_filters=true');
   });
 
-  it('sends an empty folder param for root with recursion disabled, mirroring the page list', async () => {
+  it('leaves the root+non-recursive folder mapping to the backend', async () => {
+    // Root with recursion disabled maps to folder='' server-side (mirroring
+    // the page list); the client no longer encodes this in the URL.
     vi.useFakeTimers();
 
     settingGetMock.mockImplementation((key) => {
@@ -1988,15 +2093,14 @@ describe('AutoComplete widget interactions', () => {
     await Promise.resolve();
 
     const calledUrl = fetchApiMock.mock.calls[0][0];
-    expect(calledUrl).toContain('folder=');
-    expect(calledUrl).toContain('recursive=false');
-    const parsed = new URL(calledUrl, 'https://example.com');
-    expect(parsed.searchParams.get('folder')).toBe('');
+    expect(calledUrl).not.toContain('folder=');
+    expect(calledUrl).toContain('use_active_filters=true');
   });
 
-  it('applies the active folder even when no filter-panel filters are set', async () => {
+  it('sends the flag even when only a folder is stored (no filter-panel filters)', async () => {
     // Regression: folder was skipped when lora_manager_loras_filters was
-    // missing because the filters key gate returned early.
+    // missing because the filters key gate returned early. The flag is now
+    // unconditional, and the backend injects the folder from its store.
     vi.useFakeTimers();
 
     settingGetMock.mockImplementation((key) => {
@@ -2029,7 +2133,290 @@ describe('AutoComplete widget interactions', () => {
     await Promise.resolve();
 
     const calledUrl = fetchApiMock.mock.calls[0][0];
-    expect(calledUrl).toContain('folder=Flux.1+D%2Fstyle');
-    expect(calledUrl).toContain('recursive=true');
+    expect(calledUrl).toContain('use_active_filters=true');
+    expect(calledUrl).not.toContain('folder=');
+  });
+
+  describe('discoverability hints', () => {
+    beforeEach(() => {
+      localStorage.clear();
+    });
+
+    const typeSlashCommand = async () => {
+      const input = document.createElement('textarea');
+      input.value = '/';
+      input.selectionStart = 1;
+      document.body.append(input);
+
+      caretHelperInstance.getBeforeCursor.mockReturnValue('/');
+
+      const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+      const autoComplete = new AutoComplete(input, 'prompt', { showPreview: false, minChars: 1 });
+
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return autoComplete;
+    };
+
+    it('shows the current autocomplete state below the slash command list', async () => {
+      const autoComplete = await typeSlashCommand();
+
+      const footer = autoComplete.dropdown.querySelector('.lm-autocomplete-command-footer');
+      expect(footer).not.toBeNull();
+      expect(footer.textContent).toContain('/noautocomplete to disable');
+    });
+
+    it('shows how to re-enable autocomplete in the footer when it is off', async () => {
+      settingGetMock.mockImplementation((key) => {
+        if (key === 'loramanager.prompt_tag_autocomplete') {
+          return false;
+        }
+        return undefined;
+      });
+
+      const autoComplete = await typeSlashCommand();
+
+      const footer = autoComplete.dropdown.querySelector('.lm-autocomplete-command-footer');
+      expect(footer).not.toBeNull();
+      expect(footer.textContent).toContain('/autocomplete to enable');
+    });
+
+    it('stays silent when typing with tag autocomplete disabled', async () => {
+      settingGetMock.mockImplementation((key) => {
+        if (key === 'loramanager.prompt_tag_autocomplete') {
+          return false;
+        }
+        if (key === 'loramanager.autocomplete_accept_key') {
+          return 'both';
+        }
+        return undefined;
+      });
+
+      const input = document.createElement('textarea');
+      input.value = 'hello';
+      input.selectionStart = 5;
+      document.body.append(input);
+
+      caretHelperInstance.getBeforeCursor.mockReturnValue('hello');
+
+      const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+      const autoComplete = new AutoComplete(input, 'prompt', { showPreview: false, minChars: 1 });
+
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+
+      expect(autoComplete.isVisible).toBe(false);
+      expect(fetchApiMock).not.toHaveBeenCalled();
+    });
+
+    it('shows a dismissible first-run hint on tag suggestions and remembers dismissal', async () => {
+      vi.useFakeTimers();
+
+      fetchApiMock.mockResolvedValue({
+        json: () => Promise.resolve({
+          success: true,
+          words: [{ tag_name: '1girl', category: 4, post_count: 500000 }],
+        }),
+      });
+
+      caretHelperInstance.getBeforeCursor.mockReturnValue('1gi');
+
+      const triggerSearch = async () => {
+        const input = document.createElement('textarea');
+        input.value = '1gi';
+        input.selectionStart = 3;
+        document.body.append(input);
+
+        const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+        const autoComplete = new AutoComplete(input, 'prompt', {
+          debounceDelay: 0,
+          showPreview: false,
+          minChars: 1,
+        });
+
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await vi.runAllTimersAsync();
+        await Promise.resolve();
+        return autoComplete;
+      };
+
+      const autoComplete = await triggerSearch();
+
+      const hint = autoComplete.dropdown.querySelector('.lm-autocomplete-first-run-hint');
+      expect(hint).not.toBeNull();
+      expect(hint.textContent).toContain('/noautocomplete');
+
+      hint.querySelector('button').click();
+
+      expect(autoComplete.dropdown.querySelector('.lm-autocomplete-first-run-hint')).toBeNull();
+      expect(localStorage.getItem('lm:autocomplete-disable-tip-dismissed')).toBe('1');
+
+      // A fresh instance no longer shows the hint once dismissed
+      const autoComplete2 = await triggerSearch();
+      expect(autoComplete2.dropdown.querySelector('.lm-autocomplete-first-run-hint')).toBeNull();
+    });
+  });
+
+  it('flashes the appended row on the node list after a pick', async () => {
+    fetchApiMock.mockImplementation((url) => {
+      if (url.includes('/lm/loras/usage-tips-by-path')) {
+        return Promise.resolve({
+          json: () => Promise.resolve({
+            success: true,
+            usage_tips: JSON.stringify({ strength: '1.5', clip_strength: '0.9' }),
+          }),
+        });
+      }
+      return Promise.resolve({
+        json: () => Promise.resolve({ success: true, relative_paths: ['models/example.safetensors'] }),
+      });
+    });
+
+    caretHelperInstance.getBeforeCursor.mockReturnValue('example');
+
+    const input = document.createElement('textarea');
+    input.value = 'example';
+    input.selectionStart = input.value.length;
+    input.focus = vi.fn();
+    input.setSelectionRange = vi.fn();
+    document.body.append(input);
+
+    const node = {
+      lorasWidget: { value: [], callback: vi.fn(), flashLoraEntry: vi.fn() },
+    };
+    const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+    const autoComplete = new AutoComplete(input, 'loras', {
+      debounceDelay: 0,
+      showPreview: false,
+      node,
+    });
+
+    await autoComplete.insertSelection('models/example.safetensors');
+
+    expect(node.lorasWidget.flashLoraEntry).toHaveBeenCalledWith(
+      'models/example.safetensors',
+      'added',
+    );
+  });
+
+  it('flashes an enabled row and stays quiet when the LoRA is already active', async () => {
+    const node = {
+      lorasWidget: {
+        value: [{ name: 'models/example', strength: '0.80', clipStrength: '0.80', active: false }],
+        callback: vi.fn(),
+        flashLoraEntry: vi.fn(),
+      },
+    };
+    const input = document.createElement('textarea');
+    input.value = 'example';
+    input.selectionStart = input.value.length;
+    input.focus = vi.fn();
+    input.setSelectionRange = vi.fn();
+    document.body.append(input);
+
+    const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+    const autoComplete = new AutoComplete(input, 'loras', {
+      debounceDelay: 0,
+      showPreview: false,
+      node,
+    });
+    // The render pass that builds the dropdown records which entries are on
+    // the node; seed it directly to reach the "already listed" branch.
+    autoComplete.addedLoraStatesForRender = new Map([['models/example', false]]);
+
+    await autoComplete.insertSelection('models/example.safetensors');
+
+    expect(node.lorasWidget.value[0].active).toBe(true);
+    expect(node.lorasWidget.flashLoraEntry).toHaveBeenCalledWith(
+      'models/example.safetensors',
+      'enabled',
+    );
+
+    // Already active: nothing changed, so there is nothing to confirm.
+    node.lorasWidget.flashLoraEntry.mockClear();
+    autoComplete.addedLoraStatesForRender = new Map([['models/example', true]]);
+
+    await autoComplete.insertSelection('models/example.safetensors');
+
+    expect(node.lorasWidget.flashLoraEntry).not.toHaveBeenCalled();
+  });
+
+  it('treats a wildcard token with punctuation as a completed literal', async () => {
+    const input = document.createElement('textarea');
+    document.body.append(input);
+
+    const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+    const autoComplete = new AutoComplete(input, 'prompt', {
+      debounceDelay: 0,
+      showPreview: false,
+    });
+
+    const rawText = '__jpgirlsonly_v4/anime/bang_dream!__';
+    const tokenRange = autoComplete._getPromptTokenRange(rawText, 0, rawText.length);
+
+    expect(tokenRange.tokenType).toBe('wildcard_literal');
+    expect(tokenRange.rawText).toBe(rawText);
+    expect(tokenRange.text).toBe('');
+  });
+
+  it('treats a // line as a comment instead of a command', async () => {
+    const input = document.createElement('textarea');
+    document.body.append(input);
+
+    const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+    const autoComplete = new AutoComplete(input, 'prompt', {
+      debounceDelay: 0,
+      showPreview: false,
+    });
+
+    const rawText = '  //Lighting';
+    const tokenRange = autoComplete._getPromptTokenRange(rawText, 2, rawText.length);
+
+    expect(tokenRange.tokenType).toBe('comment');
+    expect(tokenRange.text).toBe('//Lighting');
+  });
+
+  it('does not search or list commands inside a // comment line', async () => {
+    caretHelperInstance.getBeforeCursor.mockReturnValue('//Lighting');
+
+    const input = document.createElement('textarea');
+    input.value = '//Lighting';
+    input.selectionStart = input.value.length;
+    document.body.append(input);
+
+    const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+    const autoComplete = new AutoComplete(input, 'prompt', {
+      debounceDelay: 0,
+      showPreview: false,
+      minChars: 1,
+    });
+    const showCommandsSpy = vi.spyOn(autoComplete, '_showCommandList');
+
+    autoComplete.handleInput('//Lighting');
+
+    expect(showCommandsSpy).not.toHaveBeenCalled();
+    expect(autoComplete.debounceTimer).toBeNull();
+    expect(autoComplete.isVisible).toBe(false);
+    expect(autoComplete.dropdown.style.display).toBe('none');
+  });
+
+  it('stays out of a // comment line after a comma', async () => {
+    caretHelperInstance.getBeforeCursor.mockReturnValue('// note, 1gi');
+
+    const input = document.createElement('textarea');
+    input.value = '// note, 1gi';
+    input.selectionStart = input.value.length;
+    document.body.append(input);
+
+    const { AutoComplete } = await import(AUTOCOMPLETE_MODULE);
+    const autoComplete = new AutoComplete(input, 'prompt', {
+      debounceDelay: 0,
+      showPreview: false,
+      minChars: 1,
+    });
+
+    autoComplete.handleInput('// note, 1gi');
+
+    // Without the line check this would have started a tag search.
+    expect(autoComplete.debounceTimer).toBeNull();
+    expect(autoComplete.isVisible).toBe(false);
   });
 });

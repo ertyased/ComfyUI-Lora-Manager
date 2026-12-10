@@ -1,3 +1,5 @@
+import json
+import sqlite3
 from unittest.mock import AsyncMock
 
 import pytest
@@ -101,7 +103,9 @@ async def test_fallback_retries_same_provider_on_rate_limit(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fallback_continues_to_next_provider_on_rate_limit(monkeypatch):
-    """After exhausting retries on primary, fallback should continue to secondary."""
+    """#1085: a rate-limited network provider no longer fails over to another
+    network provider (that just spreads the flood); local providers such as
+    sqlite remain as a last resort."""
     sleep_mock = AsyncMock()
     monkeypatch.setattr(provider_module.asyncio, "sleep", sleep_mock)
     monkeypatch.setattr(provider_module.random, "uniform", lambda *_: 0.0)
@@ -114,13 +118,26 @@ async def test_fallback_continues_to_next_provider_on_rate_limit(monkeypatch):
         rate_limit_retry_limit=2,
     )
 
-    # After Change A: no longer raises; falls through to secondary
+    result, error = await fallback.get_model_by_hash("abc")
+
+    # Secondary is a network provider: it must NOT be consulted after the 429.
+    assert result is None
+    assert error == "Rate limited"
+    assert primary.calls == 2          # retry_limit exhausted on primary
+    assert secondary.calls == 0        # no network failover
+
+    # A local sqlite provider behind the rate-limited one is still allowed.
+    sqlite = TrackingProvider()
+    fallback = FallbackMetadataProvider(
+        [("primary", AlwaysRateLimitedProvider()), ("sqlite", sqlite)],
+        rate_limit_retry_limit=2,
+    )
+
     result, error = await fallback.get_model_by_hash("abc")
 
     assert error is None
     assert result == {"id": "secondary"}
-    assert primary.calls == 2          # retry_limit exhausted on primary
-    assert secondary.calls == 1        # secondary IS called now
+    assert sqlite.calls == 1
 
 
 @pytest.mark.asyncio
@@ -192,3 +209,116 @@ async def test_retry_helper_retries_normally_for_small_retry_after(monkeypatch):
     result, _ = await helper.run("test", succeeding)
     assert result == {"ok": True}
     assert calls == 2  # Retried once (small retry_after)
+
+
+class MiniCapableProvider(ModelMetadataProvider):
+    """Provider that serves raw file names via the mini endpoint (#1100)."""
+
+    def __init__(self, payload=None) -> None:
+        self.payload = payload
+        self.calls = []
+
+    async def get_model_by_hash(self, model_hash: str):
+        return None, None
+
+    async def get_model_versions(self, model_id: str):
+        return None
+
+    async def get_model_version(self, model_id=None, version_id=None):
+        return None
+
+    async def get_model_version_info(self, version_id: str):
+        return None, None
+
+    async def get_user_models(self, username: str, cursor=None):
+        return None
+
+    async def get_version_file_mini(self, version_id: int, file_id: int):
+        self.calls.append((version_id, file_id))
+        return self.payload
+
+
+@pytest.mark.asyncio
+async def test_base_provider_get_version_file_mini_defaults_to_none():
+    provider = TrackingProvider()
+    assert await provider.get_version_file_mini(1, 2) is None
+
+
+@pytest.mark.asyncio
+async def test_fallback_get_version_file_mini_returns_first_hit():
+    primary = TrackingProvider()  # base default: None
+    secondary = MiniCapableProvider({"fileName": "raw.safetensors"})
+
+    fallback = FallbackMetadataProvider(
+        [("primary", primary), ("secondary", secondary)],
+    )
+
+    result = await fallback.get_version_file_mini(10, 20)
+
+    assert result == {"fileName": "raw.safetensors"}
+    assert secondary.calls == [(10, 20)]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_retrying_provider_delegates_get_version_file_mini():
+    inner = MiniCapableProvider({"fileName": "raw.safetensors"})
+    wrapper = RateLimitRetryingProvider(inner, label="inner")
+
+    result = await wrapper.get_version_file_mini(10, 20)
+
+    assert result == {"fileName": "raw.safetensors"}
+    assert inner.calls == [(10, 20)]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_provider_ignores_the_empty_hash_placeholder(tmp_path):
+    """The archive DB must not resolve the zero-byte digest (#1162)."""
+    from py.services.model_metadata_provider import SQLiteModelMetadataProvider
+    from py.utils.constants import EMPTY_HASH_SHA256
+
+    db_path = tmp_path / "civitai.db"
+    provider = SQLiteModelMetadataProvider(str(db_path))
+
+    result, error = await provider.get_model_by_hash(EMPTY_HASH_SHA256)
+
+    assert result is None
+    assert error == "Model not found"
+    # The guard runs before the connection is opened.
+    assert not db_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_provider_returns_version_publication_date(tmp_path):
+    from py.services.model_metadata_provider import SQLiteModelMetadataProvider
+
+    db_path = tmp_path / "civitai.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE models (id INTEGER, name TEXT, type TEXT, data TEXT, username TEXT);
+            CREATE TABLE model_versions (
+                id INTEGER, model_id INTEGER, name TEXT, base_model TEXT,
+                data TEXT, position INTEGER, published_at TEXT
+            );
+            CREATE TABLE model_files (id INTEGER, version_id INTEGER, type TEXT, data TEXT);
+            """
+        )
+        conn.execute(
+            "INSERT INTO models VALUES (?, ?, ?, ?, ?)",
+            (10, "Model", "LORA", json.dumps({"tags": []}), "creator"),
+        )
+        conn.execute(
+            "INSERT INTO model_versions VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (20, 10, "v1", "SDXL", "{}", 1, "2024-01-02T03:04:05Z"),
+        )
+
+    provider = SQLiteModelMetadataProvider(str(db_path))
+    result, error = await provider.get_model_version_info("20")
+
+    assert error is None
+    assert result is not None
+    assert result["publishedAt"] == "2024-01-02T03:04:05Z"
+
+    versions = await provider.get_model_versions("10")
+    assert versions is not None
+    assert versions["modelVersions"][0]["publishedAt"] == "2024-01-02T03:04:05Z"

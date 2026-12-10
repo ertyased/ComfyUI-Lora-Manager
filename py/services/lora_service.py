@@ -58,6 +58,10 @@ class LoraService(BaseModelService):
             "base_model": model_data.get("base_model", ""),
             "folder": folder,
             "sha256": model_data.get("sha256", ""),
+            "hash_status": model_data.get("hash_status", "completed"),
+            "autov3": model_data.get("autov3"),
+            "quantization": model_data.get("quantization"),
+            "quantization_source": model_data.get("quantization_source"),
             "file_path": file_path.replace(os.sep, "/"),
             "file_size": model_data.get("size", 0),
             "modified": model_data.get("modified", ""),
@@ -78,6 +82,10 @@ class LoraService(BaseModelService):
             ),
             "auto_tags": model_data.get("auto_tags") or extract_auto_tags(model_data),
             "version_count": model_data.get("version_count"),
+            "source_platform": model_data.get("source_platform", ""),
+            "source_url": model_data.get("source_url", ""),
+            "source_model_id": model_data.get("source_model_id", ""),
+            "source_version_id": model_data.get("source_version_id", ""),
             "hf_url": model_data.get("hf_url", ""),
         }
 
@@ -711,12 +719,42 @@ class LoraService(BaseModelService):
                 ),
             )
 
-        # Return minimal data needed for cycling
-        return [
-            {
+        # A model name shared by several files is the only case where the node
+        # widget needs a per-file label. Count the titles once so version names
+        # are not attached to the thousands of entries that never need them.
+        title_counts: Dict[str, int] = {}
+        for lora in available_loras:
+            title = lora.get("model_name")
+            if isinstance(title, str) and title.strip():
+                key = title.strip()
+                title_counts[key] = title_counts.get(key, 0) + 1
+
+        # Return minimal data needed for cycling. usage_tips is only included
+        # when non-empty so widget consumers (recommended strength range cues)
+        # can build their lookup without inflating the payload.
+        result = []
+        for lora in available_loras:
+            title = lora.get("model_name")
+            entry = {
                 "file_name": f"{lora['folder']}/{lora['file_name']}" if lora.get("folder") else lora["file_name"],
                 "model_name": lora.get("model_name", lora["file_name"]),
                 "folder": lora.get("folder", ""),
             }
-            for lora in available_loras
-        ]
+            # Civitai version name ("Example_v2 (variant)"). Node widgets use it
+            # to tell apart different versions of a LoRA that share one title, so
+            # a row reads "[v2] Title" instead of two identical rows. Only
+            # included for shared titles with Civitai metadata, like usage_tips.
+            civitai = lora.get("civitai")
+            version_name = civitai.get("name") if isinstance(civitai, dict) else ""
+            if (
+                isinstance(version_name, str)
+                and version_name.strip()
+                and isinstance(title, str)
+                and title_counts.get(title.strip(), 0) > 1
+            ):
+                entry["version_name"] = version_name.strip()
+            usage_tips = lora.get("usage_tips")
+            if usage_tips:
+                entry["usage_tips"] = usage_tips
+            result.append(entry)
+        return result

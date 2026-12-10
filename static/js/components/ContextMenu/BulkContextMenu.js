@@ -39,14 +39,19 @@ export class BulkContextMenu extends BaseContextMenu {
         const checkUpdatesItem = this.menu.querySelector('[data-action="check-updates"]');
         const moveAllItem = this.menu.querySelector('[data-action="move-all"]');
         const autoOrganizeItem = this.menu.querySelector('[data-action="auto-organize"]');
+        const applyFilenameTemplateItem = this.menu.querySelector('[data-action="apply-filename-template"]');
         const deleteAllItem = this.menu.querySelector('[data-action="delete-all"]');
         const downloadMissingLorasItem = this.menu.querySelector('[data-action="download-missing-loras"]');
-        const repairMetadataItem = this.menu.querySelector('[data-action="repair-metadata"]');
         const reimportMetadataItem = this.menu.querySelector('[data-action="reimport-metadata"]');
         const rematchMetadataItem = this.menu.querySelector('[data-action="rematch-metadata"]');
+        const activateAllItem = this.menu.querySelector('[data-action="activate-all"]');
+        const deactivateAllItem = this.menu.querySelector('[data-action="deactivate-all"]');
 
-        if (repairMetadataItem) {
-            repairMetadataItem.style.display = config.repairMetadata ? 'flex' : 'none';
+        if (activateAllItem) {
+            activateAllItem.style.display = config.activateAll ? 'flex' : 'none';
+        }
+        if (deactivateAllItem) {
+            deactivateAllItem.style.display = config.deactivateAll ? 'flex' : 'none';
         }
         if (reimportMetadataItem) {
             reimportMetadataItem.style.display = config.reimportMetadata ? 'flex' : 'none';
@@ -96,6 +101,9 @@ export class BulkContextMenu extends BaseContextMenu {
         if (autoOrganizeItem) {
             autoOrganizeItem.style.display = config.autoOrganize ? 'flex' : 'none';
         }
+        if (applyFilenameTemplateItem) {
+            applyFilenameTemplateItem.style.display = config.filenameTemplate ? 'flex' : 'none';
+        }
         if (deleteAllItem) {
             deleteAllItem.style.display = config.deleteAll ? 'flex' : 'none';
         }
@@ -143,8 +151,8 @@ export class BulkContextMenu extends BaseContextMenu {
 
         const downloadExampleImagesSubmenu = this.menu.querySelector('[data-has-submenu="download-example-images"]');
         if (downloadExampleImagesSubmenu) {
-            // Show on model pages (loras, checkpoints, embeddings), hide on recipes
-            downloadExampleImagesSubmenu.style.display = ['loras', 'checkpoints', 'embeddings'].includes(currentModelType) ? 'flex' : 'none';
+            // Show on model pages (loras, checkpoints, embeddings, other), hide on recipes
+            downloadExampleImagesSubmenu.style.display = ['loras', 'checkpoints', 'embeddings', 'other'].includes(currentModelType) ? 'flex' : 'none';
         }
 
         const skipMetadataRefreshItem = this.menu.querySelector('[data-action="skip-metadata-refresh"]');
@@ -265,11 +273,20 @@ export class BulkContextMenu extends BaseContextMenu {
             case 'check-updates':
                 bulkManager.checkUpdatesForSelectedModels();
                 break;
+            case 'activate-all':
+                bulkManager.activateSelectedWildcards();
+                break;
+            case 'deactivate-all':
+                bulkManager.deactivateSelectedWildcards();
+                break;
             case 'move-all':
                 window.moveManager.showMoveModal('bulk');
                 break;
             case 'auto-organize':
                 bulkManager.autoOrganizeSelectedModels();
+                break;
+            case 'apply-filename-template':
+                bulkManager.applyFilenameTemplateToSelectedModels();
                 break;
             case 'skip-metadata-refresh':
                 bulkManager.setSkipMetadataRefresh(true);
@@ -282,9 +299,6 @@ export class BulkContextMenu extends BaseContextMenu {
                 break;
             case 'delete-all':
                 bulkManager.showBulkDeleteModal();
-                break;
-            case 'repair-metadata':
-                bulkManager.repairSelectedRecipes();
                 break;
             case 'rematch-metadata':
                 bulkManager.rematchSelectedRecipes();

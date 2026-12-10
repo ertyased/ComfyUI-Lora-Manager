@@ -7,7 +7,7 @@ import logging
 import os
 import time
 
-from ..utils.constants import VALID_LORA_SUB_TYPES, VALID_CHECKPOINT_SUB_TYPES
+from ..utils.constants import VALID_LORA_SUB_TYPES, VALID_CHECKPOINT_SUB_TYPES, VALID_OTHER_SUB_TYPES
 from ..utils.models import BaseModelMetadata
 from ..utils.metadata_manager import MetadataManager
 from ..utils.usage_stats import UsageStats
@@ -19,13 +19,19 @@ from .model_query import (
     SettingsProvider,
     normalize_sub_type,
     resolve_sub_type,
+    strip_model_file_extension,
 )
 from .settings_manager import get_settings_manager
-from ..utils.civitai_utils import build_civitai_model_page_url
+from .model_sources import source_group_key
+from .model_cache import sort_by_published_at
+from ..utils.civitai_utils import build_civitai_model_page_url, decode_license_flags
+from ..utils.root_paths import normalize_root_identity
+from ..utils.sidecar_paths import is_centralized
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from .model_scanner import ReconcileScope
     from .model_update_service import ModelUpdateService
 
 
@@ -92,6 +98,10 @@ class BaseModelService(ABC):
         overall_start = time.perf_counter()
 
         sort_params = self.cache_repository.parse_sort(sort_by)
+        if sort_params.key == "published":
+            backfill = getattr(self.scanner, "ensure_published_at_backfill", None)
+            if callable(backfill):
+                await backfill()
         t0 = time.perf_counter()
         if sort_params.key == "usage":
             sorted_data = await self._fetch_with_usage_sort(sort_params)
@@ -130,20 +140,57 @@ class BaseModelService(ABC):
             # base models are effectively different groups — the dedup key
             # needs to include base_model so the version count and VLM flow
             # stay consistent (card shows correct count for its base model).
-            ufs = self.settings.get("version_grouping", "same_base")
-            group_by_base = ufs == "same_base"
+            group_by_base = self._resolve_version_grouping() == "same_base"
 
-            dedup_map = {}  # (modelId [,base_model]) -> (item, version_or_modified)
-            version_counter = {}  # same-key -> count
-            standalone = []
+            # Group-aware filters must see every local version: a card stands
+            # for the whole model, so a base-model or search match on a version
+            # hidden behind the newest one must keep the card — and that
+            # matching version should be the one shown. Narrow the candidates
+            # for the representative slot, but keep counting every version so
+            # the "N versions" badge keeps the model's total.
+            # Only the filters evaluated here are group-aware; the remaining
+            # criteria (folder, tags, favorites, license, ...) still run against
+            # the chosen representative in the pipeline below.
+            # ``hash_filters`` bypass the common filter pipeline below, so only
+            # narrow when those filters will actually be applied.
+            # See issue #1210.
+            base_model_filter = (
+                set(base_models)
+                if base_models and not hash_filters
+                else set()
+            )
+            candidates = sorted_data
+            if base_model_filter:
+                candidates = [
+                    item
+                    for item in candidates
+                    if item.get("base_model") in base_model_filter
+                ]
+            if search and not hash_filters:
+                candidates = self.search_strategy.apply(
+                    candidates,
+                    search,
+                    self.search_strategy.normalize_options(search_options),
+                    fuzzy_search,
+                )
+
+            version_counter = {}  # group key -> version count (all versions)
+            grouped_items = 0
             for item in sorted_data:
-                mid = self._extract_group_key(item)
-                if mid is None:
+                key = self._group_key(item, group_by_base)
+                if key is None:
+                    continue
+                grouped_items += 1
+                version_counter[key] = version_counter.get(key, 0) + 1
+            dedup_lost = grouped_items - len(version_counter)
+
+            dedup_map = {}  # group key -> (representative, version_or_modified)
+            standalone = []
+            for item in candidates:
+                key = self._group_key(item, group_by_base)
+                if key is None:
                     standalone.append(item)
                     continue
-                key = (mid, item.get("base_model") or "") if group_by_base else mid
-                # Count all versions per key
-                version_counter[key] = version_counter.get(key, 0) + 1
                 # Prefer CivitAI version_id; fall back to modified timestamp
                 vid = self._extract_version_id(item)
                 if vid is None:
@@ -156,7 +203,6 @@ class BaseModelService(ABC):
                 item = dict(item)
                 item["version_count"] = version_counter[key]
                 dedup_map[key] = (item, vid)
-            dedup_lost = len(sorted_data) - (len(dedup_map) + len(standalone))
             sorted_data = [entry[0] for entry in dedup_map.values()] + standalone
 
         # Re-sort by version_count (grouped: after dedup; non-grouped: group internally, sort, expand)
@@ -175,17 +221,15 @@ class BaseModelService(ABC):
             else:
                 # Non-grouped mode: group internally, sort groups by count, expand
                 # Respect the version_grouping setting (same logic as grouped dedup)
-                ufs = self.settings.get("version_grouping", "same_base")
-                group_by_base = ufs == "same_base"
+                group_by_base = self._resolve_version_grouping() == "same_base"
 
                 model_groups: Dict[Any, List[Dict[str, Any]]] = {}
                 ungrouped_standalone: List[Dict[str, Any]] = []
                 for item in sorted_data:
-                    mid = self._extract_group_key(item)
-                    if mid is None:
+                    key = self._group_key(item, group_by_base)
+                    if key is None:
                         ungrouped_standalone.append(item)
                         continue
-                    key = (mid, item.get("base_model") or "") if group_by_base else mid
                     model_groups.setdefault(key, []).append(item)
                 # Sort versions within each group by version id (descending);
                 # fall back to modified timestamp for non-CivitAI sources.
@@ -207,6 +251,17 @@ class BaseModelService(ABC):
                 for items in sorted_groups:
                     sorted_data.extend(items)
                 sorted_data.extend(ungrouped_standalone)
+
+        if (
+            sort_params.key == "published"
+            and kwargs.get("group_by_model")
+            and civitai_model_id is None
+        ):
+            sorted_data = sort_by_published_at(
+                sorted_data,
+                sort_params.order,
+                lambda item: (item.get("model_name") or item.get("file_name") or ""),
+            )
 
         t1 = time.perf_counter()
         if hash_filters:
@@ -390,6 +445,12 @@ class BaseModelService(ABC):
                 float(item.get("modified", 0.0) or 0.0),
                 (item.get("model_name") or item.get("file_name") or "").lower(),
                 item.get("file_path", "").lower(),
+            )
+        elif key_name == "published":
+            return sort_by_published_at(
+                data,
+                sort_params.order,
+                lambda item: (item.get("model_name") or item.get("file_name") or ""),
             )
         elif key_name == "random":
             # Seeded random shuffle: same seed -> same order (stable pagination)
@@ -584,6 +645,17 @@ class BaseModelService(ABC):
 
         return filtered_data
 
+    async def annotate_update_flags(
+        self,
+        items: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Attach ``update_available`` to a one-off set of response items.
+
+        Paginated listing paths call the private implementation directly; the
+        details endpoint uses this wrapper for a single model.
+        """
+        return await self._annotate_update_flags(items)
+
     async def _annotate_update_flags(
         self,
         items: List[Dict[str, Any]],
@@ -617,12 +689,7 @@ class BaseModelService(ABC):
         if not ordered_ids:
             return annotated
 
-        strategy_value = self.settings.get("version_grouping")
-        if isinstance(strategy_value, str) and strategy_value.strip():
-            strategy = strategy_value.strip().lower()
-        else:
-            strategy = "same_base"
-        same_base_mode = strategy == "same_base"
+        same_base_mode = self._resolve_version_grouping() == "same_base"
 
         # Check user setting for hiding early access updates
         hide_early_access = False
@@ -740,31 +807,42 @@ class BaseModelService(ABC):
         return annotated
 
     @staticmethod
-    def _extract_hf_group_key(item: Dict[str, Any]) -> Optional[str]:
-        """Extract `hf:{owner}/{repo}` from item's ``hf_url``, or None."""
-        hf_url = item.get("hf_url") if isinstance(item, dict) else None
-        if not hf_url or not isinstance(hf_url, str):
-            return None
-        m = re.match(
-            r"https?://huggingface\.co/([^/]+/[^/]+)", hf_url.strip()
-        )
-        if not m:
-            return None
-        return f"hf:{m.group(1)}"
+    def _extract_source_group_key(item: Dict[str, Any]) -> Optional[str]:
+        """Return the external-source group key for *item*, or None.
+
+        Only sources with a site-native model identity yield a key:
+        ModelScope groups by its published-model id (``ms:{id}``), TensorArt
+        by its numeric model id (``ta:{id}``); Hugging Face models never
+        group (see :meth:`ModelSource.group_key`).
+        """
+        return source_group_key(item)
 
     @staticmethod
     def _extract_group_key(item: Dict[str, Any]) -> Union[int, str, None]:
-        """Return the group identity key: CivitAI modelId (int) or HF repo (str).
+        """Return the group identity key.
 
         Preference order:
         1. CivitAI ``modelId`` (int)
-        2. HF repo identity ``hf:{owner}/{repo}`` (str)
+        2. External model source identity, e.g. ``ms:{model_id}``,
+           ``ta:{model_id}`` (str)
         3. ``None`` (no known grouping source)
         """
         mid = BaseModelService._extract_model_id(item)
         if mid is not None:
             return mid
-        return BaseModelService._extract_hf_group_key(item)
+        return BaseModelService._extract_source_group_key(item)
+
+    def _group_key(self, item: Dict[str, Any], group_by_base: bool) -> Any:
+        """Return the version-group key for *item*, or ``None`` when ungrouped.
+
+        With ``group_by_base`` the base model is part of the identity, so
+        versions for different base models are distinct cards; otherwise the
+        model identity alone decides the group.
+        """
+        mid = self._extract_group_key(item)
+        if mid is None:
+            return None
+        return (mid, item.get("base_model") or "") if group_by_base else mid
 
     @staticmethod
     def _extract_model_id(item: Dict[str, Any]) -> Optional[int]:
@@ -820,6 +898,20 @@ class BaseModelService(ABC):
             except Exception:
                 return None
         return candidate.lower() if candidate else None
+
+    def _resolve_version_grouping(self) -> str:
+        """Return the normalized ``version_grouping`` strategy.
+
+        The value is stored as-is in ``settings.json``, so legacy or hand-edited
+        entries can carry surrounding whitespace or a different case. List
+        grouping, the ``versions_count`` sort and the update-badge scope must
+        all interpret the strategy the same way, hence one normalize helper.
+        Anything that is not a usable string falls back to ``same_base``.
+        """
+        value = self.settings.get("version_grouping", "same_base")
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+        return "same_base"
 
     def _build_highest_local_versions_by_base(self, record) -> Dict[str, int]:
         """Return the highest local version id known for each normalized base model."""
@@ -904,6 +996,11 @@ class BaseModelService(ABC):
                 and normalized_type not in VALID_CHECKPOINT_SUB_TYPES
             ):
                 continue
+            if (
+                self.model_type == "other"
+                and normalized_type not in VALID_OTHER_SUB_TYPES
+            ):
+                continue
 
             type_counts[normalized_type] = type_counts.get(normalized_type, 0) + 1
 
@@ -931,12 +1028,33 @@ class BaseModelService(ABC):
         return self.scanner.get_hash_by_path(file_path)
 
     async def scan_models(
-        self, force_refresh: bool = False, rebuild_cache: bool = False
-    ):
-        """Trigger model scanning"""
-        return await self.scanner.get_cached_data(
-            force_refresh=force_refresh, rebuild_cache=rebuild_cache
+        self,
+        force_refresh: bool = False,
+        rebuild_cache: bool = False,
+        scope: Optional["ReconcileScope"] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Trigger model scanning, optionally restricted to a scope.
+
+        Returns the reconcile summary (added / removed / repaired / skipped
+        roots / kept entries) for incremental scans, ``None`` for a full
+        rebuild.
+        """
+        await self.scanner.get_cached_data(
+            force_refresh=force_refresh, rebuild_cache=rebuild_cache, scope=scope
         )
+        return self.scanner.last_reconcile_summary
+
+    def describe_model_roots(self) -> List[Dict[str, Any]]:
+        """Describe configured roots (label / reachability / cached count).
+
+        Pure read: callers that want a drive which was plugged in after startup to
+        appear as a normal row call :meth:`refresh_model_roots` first.
+        """
+        return self.scanner.describe_model_roots()
+
+    def refresh_model_roots(self) -> List[str]:
+        """Admit configured roots that became readable again (append-only)."""
+        return self.scanner.refresh_model_roots()
 
     async def get_model_info_by_name(self, name: str):
         """Get model information by name"""
@@ -952,7 +1070,10 @@ class BaseModelService(ABC):
             return {}
 
         fields = (
-            ["id", "modelId", "name", "trainedWords"]
+            # ``creator`` travels with the lightweight payload so the model modal
+            # can still show who published the model when the on-disk metadata
+            # (the only full-payload source) lives on an offline drive.
+            ["id", "modelId", "name", "creator", "trainedWords"]
             if minimal
             else [
                 "id",
@@ -972,14 +1093,25 @@ class BaseModelService(ABC):
         )
         return {k: data[k] for k in fields if k in data}
 
-    async def get_folder_tree(self, model_root: str) -> Dict[str, Any]:
+    async def _get_tree_folders(self, cache, include_empty: bool) -> List[str]:
+        """Return the folder list backing folder tree responses.
+
+        With ``include_empty`` the directories are enumerated live from the
+        filesystem (including empty ones) via the scanner; otherwise the
+        models-only ``cache.folders`` list is used unchanged.
+        """
+        if include_empty:
+            return await self.scanner.get_all_folders()
+        return cache.folders
+
+    async def get_folder_tree(self, model_root: str, include_empty: bool = False) -> Dict[str, Any]:
         """Get hierarchical folder tree for a specific model root"""
         cache = await self.scanner.get_cached_data()
 
         # Build tree structure from folders
         tree = {}
 
-        for folder in cache.folders:
+        for folder in await self._get_tree_folders(cache, include_empty):
             # Check if this folder belongs to the specified model root
             folder_belongs_to_root = False
             for root in self.scanner.get_model_roots():
@@ -1001,7 +1133,7 @@ class BaseModelService(ABC):
 
         return tree
 
-    async def get_unified_folder_tree(self) -> Dict[str, Any]:
+    async def get_unified_folder_tree(self, include_empty: bool = False) -> Dict[str, Any]:
         """Get unified folder tree across all model roots"""
         cache = await self.scanner.get_cached_data()
 
@@ -1011,7 +1143,7 @@ class BaseModelService(ABC):
         # Get all model roots for path normalization
         model_roots = self.scanner.get_model_roots()
 
-        for folder in cache.folders:
+        for folder in await self._get_tree_folders(cache, include_empty):
             if not folder:  # Skip empty folders
                 continue
 
@@ -1204,6 +1336,119 @@ class BaseModelService(ABC):
 
         return self.filter_civitai_data(metadata.to_dict().get("civitai", {}))
 
+    async def get_model_metadata_with_fallback(
+        self, file_path: str
+    ) -> tuple[Optional[Dict[str, Any]], bool, bool]:
+        """Load model metadata, degrading to cached values when the disk is gone.
+
+        Returns ``(metadata, partial, offline)``:
+
+        * ``metadata`` — the on-disk CivitAI payload, or a payload rebuilt from
+          the in-memory/SQLite cache when ``.metadata.json`` cannot be read.
+        * ``partial`` — ``True`` when the payload came from the cache, i.e. it
+          only carries what the lightweight cache entry retains.
+        * ``offline`` — ``True`` when the file does not sit under a currently
+          reachable model root (switched-off drive, unmounted share).
+
+        A model whose drive is offline is deliberately *not* treated as deleted:
+        the scanner keeps its cache entry, so the modal can still show the
+        creator, version name, trigger words, license permissions and ids.
+        """
+        offline = self._is_model_path_offline(file_path)
+        if offline and not is_centralized():
+            # Alongside storage keeps the sidecar next to the model, so an
+            # unreachable model path means an unreachable sidecar. Skip the
+            # stat() that can block for seconds on a dead network share and go
+            # straight to the cache: once the drive is reconnected the refresh
+            # menu / a scan admits the root and this reads the sidecar again.
+            metadata = None
+        else:
+            # Centralized storage can still serve the real payload while the
+            # model drive is off — the sidecar lives on the app's own disk.
+            metadata = await self.get_model_metadata(file_path)
+        if metadata is not None:
+            return metadata, False, offline
+
+        entry = await self._find_cache_entry(file_path)
+        if entry is None:
+            return None, False, offline
+
+        # Nothing CivitAI-shaped was ever cached for this model (e.g. a plain
+        # HuggingFace download): reporting an empty partial payload would only
+        # raise an "incomplete metadata" notice for a model that never had any,
+        # so keep the 404 the modal already handles.
+        cached_civitai = entry.get("civitai")
+        if not isinstance(cached_civitai, dict) or not cached_civitai:
+            return None, False, offline
+
+        return self._cached_civitai_payload(entry), True, offline
+
+    def _is_model_path_offline(self, file_path: str) -> bool:
+        """Return ``True`` when *file_path* is outside every reachable root.
+
+        In-memory check only: the live root list is what the scanner admitted,
+        so a switched-off drive answers without a ``stat()`` that can block for
+        seconds on a dead network share.
+        """
+        check = getattr(self.scanner, "is_file_path_available", None)
+        if not callable(check):
+            return False
+        try:
+            return not check(file_path)
+        except Exception:  # pragma: no cover - defensive guard
+            return False
+
+    async def _find_cache_entry(self, file_path: str) -> Optional[Dict[str, Any]]:
+        """Return the cached list entry for *file_path*, if there is one."""
+        if not file_path:
+            return None
+        try:
+            cache = await self.scanner.get_cached_data()
+        except Exception:  # pragma: no cover - defensive guard
+            return None
+
+        candidate = str(file_path).replace("\\", "/")
+        raw_data = getattr(cache, "raw_data", None) or []
+        for entry in raw_data:
+            if isinstance(entry, dict) and entry.get("file_path") == candidate:
+                return entry
+
+        # The cache stores forward-slashed business paths; fold spelling,
+        # separators and (on Windows) case before giving up.
+        target = normalize_root_identity(file_path)
+        if not target:
+            return None
+        for entry in raw_data:
+            if not isinstance(entry, dict):
+                continue
+            if normalize_root_identity(entry.get("file_path", "")) == target:
+                return entry
+        return None
+
+    def _cached_civitai_payload(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        """Rebuild a CivitAI payload from the lightweight cache entry.
+
+        The cache keeps only the fields the grid needs, plus the license
+        permissions as a bitfield. Decoding that bitfield restores the
+        ``civitai.model`` section the modal renders its license icons from;
+        everything the cache never stored (description, example images, creator
+        avatar) stays absent rather than being invented.
+        """
+        civitai = entry.get("civitai")
+        payload: Dict[str, Any] = dict(civitai) if isinstance(civitai, dict) else {}
+
+        model_section = payload.get("model")
+        if isinstance(model_section, dict):
+            merged = dict(model_section)
+            merged.update(decode_license_flags(entry.get("license_flags")))
+            payload["model"] = merged
+
+        base_model = entry.get("base_model")
+        if base_model and not payload.get("baseModel"):
+            payload["baseModel"] = base_model
+
+        return self.filter_civitai_data(payload)
+
     async def get_model_description(self, file_path: str) -> Optional[str]:
         """Return the stored modelDescription field for a model."""
         metadata, should_skip = await MetadataManager.load_metadata(
@@ -1215,7 +1460,12 @@ class BaseModelService(ABC):
 
     @staticmethod
     def _parse_search_tokens(search_term: str) -> tuple[List[str], List[str]]:
-        """Split a search string into include and exclude tokens."""
+        """Split a search string into include and exclude tokens.
+
+        Tokens are extension-free: paths are compared without their extension,
+        so a filename pasted from the file manager (``foo.safetensors``) must
+        be normalized the same way before matching.
+        """
         include_terms: List[str] = []
         exclude_terms: List[str] = []
 
@@ -1225,9 +1475,13 @@ class BaseModelService(ABC):
                 continue
 
             if term.startswith("-") and len(term) > 1:
-                exclude_terms.append(term[1:].lower())
+                term = strip_model_file_extension(term[1:])
+                if term:
+                    exclude_terms.append(term.lower())
             else:
-                include_terms.append(term.lower())
+                term = strip_model_file_extension(term)
+                if term:
+                    include_terms.append(term.lower())
 
         return include_terms, exclude_terms
 
@@ -1284,7 +1538,116 @@ class BaseModelService(ABC):
             path_for_sorting,
         )
 
+    @staticmethod
+    def _relative_path_folder_group_sort_key(
+        relative_path: str, include_terms: List[str]
+    ) -> tuple:
+        """Group paths by folder, then sort by relevance within each group.
+
+        Folders are ordered alphabetically (case-insensitive) by their full
+        folder path, with root-level files (empty folder) first. Within a
+        folder, paths keep the relevance ordering of
+        ``_relative_path_sort_key``. This keeps same-folder entries together
+        in the autocomplete dropdown instead of interleaving them by filename.
+        """
+        path_for_sorting = BaseModelService._remove_model_extension(
+            relative_path.lower()
+        )
+        folder = path_for_sorting.rpartition(os.sep)[0]
+
+        return (folder,) + BaseModelService._relative_path_sort_key(
+            relative_path, include_terms
+        )
+
+    async def _apply_model_filters(
+        self,
+        data: List[Dict[str, Any]],
+        *,
+        folder: Optional[str] = None,
+        folder_include: Optional[list[str]] = None,
+        folder_exclude: Optional[list[str]] = None,
+        base_models: Optional[list[str]] = None,
+        model_types: Optional[list[str]] = None,
+        tags: Optional[dict[str, str]] = None,
+        auto_tags: Optional[dict[str, str]] = None,
+        tag_logic: str = "any",
+        credit_required: Optional[bool] = None,
+        allow_selling_generated_content: Optional[bool] = None,
+        recursive: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Apply the list-endpoint filter pipeline to raw cache entries.
+
+        Shared by the autocomplete search and the LoRA folder index so the
+        ComfyUI side filters exactly like the manager page does.
+        """
+        # Auto-tags are not stored in the scanner cache — they are computed
+        # on the fly. Pre-compute them only when an auto-tag filter is
+        # active to avoid mutating cache entries unnecessarily.
+        if auto_tags:
+            from .auto_tag_service import extract_auto_tags
+
+            for item in data:
+                if not item.get("auto_tags"):
+                    item["auto_tags"] = extract_auto_tags(item)
+
+        criteria = FilterCriteria(
+            folder=folder,
+            folder_include=folder_include,
+            folder_exclude=folder_exclude,
+            base_models=base_models,
+            model_types=model_types,
+            tags=tags,
+            auto_tags=auto_tags,
+            search_options={"recursive": recursive},
+            tag_logic=tag_logic,
+        )
+        filtered = self.filter_set.apply(data, criteria)
+        if credit_required is not None:
+            filtered = await self._apply_credit_required_filter(
+                filtered, credit_required
+            )
+        if allow_selling_generated_content is not None:
+            filtered = await self._apply_allow_selling_filter(
+                filtered, allow_selling_generated_content
+            )
+        return filtered
+
+    async def get_active_filtered_models(self) -> List[Dict[str, Any]]:
+        """Return cache entries narrowed by the manager page's active filters.
+
+        The manager page mirrors its filter state to the backend, so the
+        folder index can be built from the same subset the page lists without
+        trusting any client-side storage.
+        """
+        from .active_filters_store import (
+            ActiveFiltersStore,
+            active_filters_to_query_kwargs,
+        )
+
+        cache = await self.scanner.get_cached_data()
+        stored = ActiveFiltersStore.get_instance().get_filters(self.model_type)
+        return await self._apply_model_filters(
+            cache.raw_data, **active_filters_to_query_kwargs(stored)
+        )
+
     async def search_relative_paths(
+        self,
+        search_term: str,
+        limit: int = 15,
+        offset: int = 0,
+        **kwargs: Any,
+    ) -> List[str]:
+        """Search relative paths for autocomplete (paths only).
+
+        Thin wrapper over :meth:`search_relative_path_matches` that keeps the
+        historical response shape: a list of relative path strings.
+        """
+        matches = await self.search_relative_path_matches(
+            search_term, limit, offset, **kwargs
+        )
+        return [match["relative_path"] for match in matches]
+
+    async def search_relative_path_matches(
         self,
         search_term: str,
         limit: int = 15,
@@ -1302,12 +1665,19 @@ class BaseModelService(ABC):
         allow_selling_generated_content: Optional[bool] = None,
         recursive: bool = True,
         apply_filters: bool = False,
-    ) -> List[str]:
-        """Search model relative file paths for autocomplete functionality.
+        match_model_name: bool = False,
+    ) -> List[Dict[str, str]]:
+        """Search model entries for autocomplete, returning path and title.
 
         Optional filter kwargs mirror the filters used by the list endpoint
         (/api/lm/{prefix}/list). When no filter kwargs are provided the
         behavior is identical to plain token-based path matching.
+
+        With ``match_model_name`` enabled, entries whose library title matches
+        the same tokens are also returned. Title-only matches are appended
+        after every path match, so the historical filename ordering (and the
+        ability to find a file by name) is unchanged. Tokens must all hit the
+        same field: a query is either a path query or a title query.
         """
         cache = await self.scanner.get_cached_data()
         include_terms, exclude_terms = self._parse_search_tokens(search_term)
@@ -1328,17 +1698,8 @@ class BaseModelService(ABC):
             ]
         )
         if has_filters:
-            # Auto-tags are not stored in the scanner cache — they are computed
-            # on the fly. Pre-compute them only when an auto-tag filter is
-            # active to avoid mutating cache entries unnecessarily.
-            if auto_tags:
-                from .auto_tag_service import extract_auto_tags
-
-                for item in data:
-                    if not item.get("auto_tags"):
-                        item["auto_tags"] = extract_auto_tags(item)
-
-            criteria = FilterCriteria(
+            data = await self._apply_model_filters(
+                data,
                 folder=folder,
                 folder_include=folder_include,
                 folder_exclude=folder_exclude,
@@ -1346,25 +1707,21 @@ class BaseModelService(ABC):
                 model_types=model_types,
                 tags=tags,
                 auto_tags=auto_tags,
-                search_options={"recursive": recursive},
                 tag_logic=tag_logic,
+                credit_required=credit_required,
+                allow_selling_generated_content=allow_selling_generated_content,
+                recursive=recursive,
             )
-            data = self.filter_set.apply(data, criteria)
-            if credit_required is not None:
-                data = await self._apply_credit_required_filter(
-                    data, credit_required
-                )
-            if allow_selling_generated_content is not None:
-                data = await self._apply_allow_selling_filter(
-                    data, allow_selling_generated_content
-                )
 
-        matching_paths = []
+        path_matches: List[Dict[str, str]] = []
+        title_only_matches: List[Dict[str, str]] = []
 
         # Get model roots for path calculation
         model_roots = self.scanner.get_model_roots()
 
-        # Collect all matching paths first (needed for proper sorting and offset)
+        # Collect all matching entries first (needed for proper sorting and
+        # offset). Path matches keep the historical ordering; title-only
+        # matches are collected separately so they can never outrank them.
         for model in data:
             file_path = model.get("file_path", "")
             if not file_path:
@@ -1387,18 +1744,45 @@ class BaseModelService(ABC):
             if not relative_path:
                 continue
 
+            model_name = str(model.get("model_name") or "")
             relative_lower = relative_path.lower()
             if self._relative_path_matches_tokens(
                 relative_lower, include_terms, exclude_terms
             ):
-                matching_paths.append(relative_path)
+                path_matches.append(
+                    {"relative_path": relative_path, "model_name": model_name}
+                )
+                continue
 
-        # Sort by relevance (prefix and earliest hits first, then by length and alphabetically)
-        matching_paths.sort(
-            key=lambda relative: self._relative_path_sort_key(relative, include_terms)
+            if not match_model_name or not model_name:
+                continue
+
+            if self._relative_path_matches_tokens(
+                model_name.lower(), include_terms, exclude_terms
+            ):
+                title_only_matches.append(
+                    {"relative_path": relative_path, "model_name": model_name}
+                )
+
+        # Group path matches by folder (root first, then alphabetically) and
+        # sort by relevance within each folder group. Title-only matches follow
+        # in title order, so a title search adds rows without reordering the
+        # filename results users already rely on.
+        path_matches.sort(
+            key=lambda match: self._relative_path_folder_group_sort_key(
+                match["relative_path"], include_terms
+            )
+        )
+        title_only_matches.sort(
+            key=lambda match: (
+                match["model_name"].lower(),
+                match["relative_path"].lower(),
+            )
         )
 
+        matches = path_matches + title_only_matches
+
         # Apply offset and limit
-        start = min(offset, len(matching_paths))
-        end = min(start + limit, len(matching_paths))
-        return matching_paths[start:end]
+        start = min(offset, len(matches))
+        end = min(start + limit, len(matches))
+        return matches[start:end]

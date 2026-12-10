@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Iterable, Optional
 
 from .downloader import DownloadProgress
 
@@ -87,11 +87,24 @@ class DownloadCoordinator:
             progress_callback=progress_callback,
             download_id=download_id,
             source=payload.get("source"),
-            file_params=payload.get("file_params"),
+            # Normalize falsy file_params (e.g. {}) to None so download gates
+            # treat it as "no explicit file selection" (#1058).
+            file_params=payload.get("file_params") or None,
         )
 
         result["download_id"] = download_id
         return result
+
+    async def resolve_download_target(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        download_manager = await self._download_manager_factory()
+        return await download_manager.resolve_download_target(
+            model_id=self._parse_optional_int(payload.get("model_id"), "model_id"),
+            model_version_id=self._parse_optional_int(
+                payload.get("model_version_id"), "model_version_id"
+            ),
+            source=payload.get("source"),
+            file_params=payload.get("file_params") or None,
+        )
 
     async def cancel_download(self, download_id: str) -> Dict[str, Any]:
         """Cancel an active download and emit a broadcast event."""
@@ -183,6 +196,14 @@ class DownloadCoordinator:
 
         download_manager = await self._download_manager_factory()
         return await download_manager.get_active_downloads()
+
+    async def discard_cleared_downloads(self, download_ids: Iterable[str]) -> int:
+        """Tear down in-memory/aria2 tracking for queue-cleared downloads."""
+
+        if not download_ids:
+            return 0
+        download_manager = await self._download_manager_factory()
+        return await download_manager.discard_cleared_downloads(download_ids)
 
     def _parse_optional_int(self, value: Any, field: str) -> Optional[int]:
         """Parse an optional integer from user input."""

@@ -1,17 +1,29 @@
-# Library Switching and Preview Routes
+# Preview Routes
 
-Library switching no longer requires restarting the backend. The preview
-thumbnails shown in the UI are now served through a dynamic endpoint that
-resolves files against the folders registered for the active library at request
-time. This allows the multi-library flow to update model roots without touching
-the aiohttp router, so previews remain available immediately after a switch.
+Multi-library support and library switching have been removed. On upgrade, all
+configured library folder paths are merged into the active library, and the
+`libraries` / `active_library` keys are removed from `settings.json`. Legacy
+library-named caches are migrated to the default cache namespace. Multiple
+folder roots within that single library remain fully supported.
+
+The preview thumbnails shown in the UI are served through a dynamic endpoint
+that resolves files against the currently configured folders at request time.
+This keeps previews available when model roots change without touching the
+aiohttp router.
 
 ## How the dynamic preview endpoint works
 
-* `config.get_preview_static_url()` now returns `/api/lm/previews?path=<encoded>`
-  for any preview path. The raw filesystem location is URL encoded so that it
-  can be passed through the query string without leaking directory structure in
-  the route itself.【F:py/config.py†L398-L404】
+* `config.get_preview_static_url()` now returns
+  `/api/lm/previews?path=<encoded>&v=<mtime_ns>` for any preview path. The raw
+  filesystem location is URL encoded so that it can be passed through the query
+  string without leaking directory structure in the route itself. The `v`
+  parameter carries the preview file's modification time so a rewritten preview
+  (e.g. delete + recreate an LM-managed workflow) produces a fresh URL that
+  bypasses the browser's day-long cache; the handler ignores it.【F:py/config.py†L398-L404】
+  Because the URL no longer ends with the media extension, clients must not
+  pick between `<img>` and `<video>` with a suffix check: derive the extension
+  from the decoded `path` value (`static/js/utils/mediaTypes.js` for the web
+  UI, `web/comfyui/mediaTypes.js` for the ComfyUI widgets).
 * `PreviewRoutes` exposes the `/api/lm/previews` handler which validates the
   decoded path against the directories registered for the current library. The
   request is rejected if it falls outside those roots or if the file does not
@@ -22,7 +34,6 @@ the aiohttp router, so previews remain available immediately after a switch.
   checks preview requests against this cache.【F:py/config.py†L51-L68】【F:py/config.py†L180-L248】【F:py/config.py†L332-L346】
 
 Both the ComfyUI runtime (`LoraManager.add_routes`) and the standalone launcher
-(`StandaloneLoraManager.add_routes`) register the new preview routes instead of
-mounting a static directory per root. Switching libraries therefore works
-without restarting the application, and preview URLs generated before or after a
-switch continue to resolve correctly.【F:py/lora_manager.py†L21-L82】【F:standalone.py†L302-L315】
+(`StandaloneLoraManager.add_routes`) register the preview routes instead of
+mounting a static directory per root. Preview URLs therefore continue to resolve
+correctly when the configured roots change.【F:py/lora_manager.py†L21-L82】【F:standalone.py†L302-L315】

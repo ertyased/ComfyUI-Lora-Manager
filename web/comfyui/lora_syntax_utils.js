@@ -1,4 +1,5 @@
 import { LORA_PATTERN } from "./utils.js";
+import { formatLbwSyntax } from "./lora_block_weight.js";
 
 const DEFAULT_DECIMALS = 2;
 const DEFAULT_DEBOUNCE_MS = 80;
@@ -30,7 +31,10 @@ function shouldIncludeClipStrength(lora, hadClipFromText) {
     return true;
   }
 
-  return Boolean(lora?.expanded || hadClipFromText);
+  // A collapsed row has one effective strength. Do not keep a duplicate
+  // second value just because the original tag had one: that leaves the text,
+  // the row and the info card showing different numbers.
+  return Boolean(lora?.expanded);
 }
 
 function cleanupLoraSyntax(text) {
@@ -38,7 +42,17 @@ function cleanupLoraSyntax(text) {
     return "";
   }
 
-  let cleaned = text
+  // Protect <lora:...> tags with placeholders before cleanup: names inside
+  // the tags may legitimately contain repeated spaces or commas (e.g.
+  // "test -  0021"), and collapsing them breaks file resolution at runtime.
+  const protectedTags = [];
+  LORA_PATTERN.lastIndex = 0;
+  const masked = text.replace(LORA_PATTERN, (match) => {
+    protectedTags.push(match);
+    return `\u0000${protectedTags.length - 1}\u0000`;
+  });
+
+  let cleaned = masked
     .replace(/\s+/g, " ")
     .replace(/,\s*,+/g, ",")
     .replace(/\s*,\s*/g, ",")
@@ -51,7 +65,9 @@ function cleanupLoraSyntax(text) {
   cleaned = cleaned.replace(/(^,)|(,$)/g, "");
   cleaned = cleaned.replace(/,\s*/g, ", ");
 
-  return cleaned.trim();
+  return cleaned
+    .trim()
+    .replace(/\u0000(\d+)\u0000/g, (_, index) => protectedTags[Number(index)]);
 }
 
 export function applyLoraValuesToText(originalText, loras) {
@@ -88,11 +104,10 @@ export function applyLoraValuesToText(originalText, loras) {
 
       const includeClip = shouldIncludeClipStrength(lora, clipStrength);
 
-      if (includeClip) {
-        return `<lora:${name}:${formattedStrength}:${formattedClip}>`;
-      }
-
-      return `<lora:${name}:${formattedStrength}>`;
+      const clipPart = includeClip ? `:${formattedClip}` : "";
+      const lbwSyntax = formatLbwSyntax(lora.lbw);
+      const lbwPart = lbwSyntax ? `:${lbwSyntax}` : "";
+      return `<lora:${name}:${formattedStrength}${clipPart}${lbwPart}>`;
     }
   );
 
@@ -116,11 +131,10 @@ export function applyLoraValuesToText(originalText, loras) {
     );
     const includeClip = shouldIncludeClipStrength(lora, null);
 
-    const syntax = includeClip
-      ? `<lora:${name}:${formattedStrength}:${formattedClip}>`
-      : `<lora:${name}:${formattedStrength}>`;
-
-    missingEntries.push(syntax);
+    const clipPart = includeClip ? `:${formattedClip}` : "";
+    const lbwSyntax = formatLbwSyntax(lora.lbw);
+    const lbwPart = lbwSyntax ? `:${lbwSyntax}` : "";
+    missingEntries.push(`<lora:${name}:${formattedStrength}${clipPart}${lbwPart}>`);
   });
 
   if (missingEntries.length === 0) {

@@ -1,29 +1,39 @@
 from __future__ import annotations
 
 from typing import Any
-import inspect
 
 from ..services.wildcard_service import (
     contains_dynamic_syntax,
     get_wildcard_service,
     is_trigger_words_input,
+    linked_text_requires_rerun,
 )
+from ..utils.prompt_text import strip_prompt_comments
 
 
-class _PromptOptionalInputs:
-    """Lookup that preserves explicit optional inputs and dynamic trigger slots."""
+class _PromptOptionalInputs(dict):
+    """Optional-input mapping that also resolves dynamically added trigger slots.
+
+    Inheriting ``dict`` keeps ``INPUT_TYPES()`` JSON-serializable for ComfyUI's
+    ``/object_info`` route: it serializes the stored entries, exactly as the plain
+    dict did before. The overridden ``__contains__``/``__getitem__`` let the
+    execution side resolve ``trigger_words3``-style inputs the frontend adds on
+    demand. This replaces the previous ``inspect.stack()`` check for the
+    ``get_input_info`` caller, which the registry security scan reports as
+    anti-debugging.
+    """
 
     def __init__(self, explicit_inputs: dict[str, tuple[str, dict[str, Any]]]) -> None:
-        self._explicit_inputs = explicit_inputs
+        super().__init__(explicit_inputs)
 
     def __contains__(self, item: object) -> bool:
         if not isinstance(item, str):
             return False
-        return item in self._explicit_inputs or is_trigger_words_input(item)
+        return super().__contains__(item) or is_trigger_words_input(item)
 
     def __getitem__(self, key: str) -> tuple[str, dict[str, Any]]:
-        if key in self._explicit_inputs:
-            return self._explicit_inputs[key]
+        if super().__contains__(key):
+            return super().__getitem__(key)
         if is_trigger_words_input(key):
             return (
                 "STRING",
@@ -43,7 +53,8 @@ class PromptLM:
     DESCRIPTION = (
         "Encodes a text prompt using a CLIP model into an embedding that can be used "
         "to guide the diffusion model towards generating specific images. "
-        "Supports dynamic trigger words inputs and runtime wildcard expansion."
+        "Supports dynamic trigger words inputs and runtime wildcard expansion. "
+        "Prompt lines starting with // are comments and are not encoded."
     )
 
     @classmethod
@@ -65,10 +76,6 @@ class PromptLM:
             ),
         }
 
-        stack = inspect.stack()
-        if len(stack) > 2 and stack[2].function == "get_input_info":
-            optional_inputs = _PromptOptionalInputs(optional_inputs)  # pyright: ignore[reportAssignmentType]
-
         return {
             "required": {
                 "text": (
@@ -76,7 +83,7 @@ class PromptLM:
                     {
                         "widgetType": "AUTOCOMPLETE_TEXT_PROMPT",
                         "placeholder": "Enter prompt... /character, /artist, /wildcard for quick search",
-                        "tooltip": "The text to be encoded. Wildcard references inserted with /wildcard are expanded at runtime.",
+                        "tooltip": "The text to be encoded. Wildcard references inserted with /wildcard are expanded at runtime. Lines starting with // are comments and are not encoded.",
                     },
                 ),
                 "clip": (
@@ -84,7 +91,11 @@ class PromptLM:
                     {"tooltip": "The CLIP model used for encoding the text."},
                 ),
             },
-            "optional": optional_inputs,
+            "optional": _PromptOptionalInputs(optional_inputs),
+            "hidden": {
+                "prompt": "PROMPT",
+                "unique_id": "UNIQUE_ID",
+            },
         }
 
     RETURN_TYPES = ("CONDITIONING", "STRING")
@@ -100,10 +111,16 @@ class PromptLM:
         text: str,
         clip: Any | None = None,
         seed: int | None = None,
+        prompt: dict | None = None,
+        unique_id: str | None = None,
         **kwargs: Any,
     ):
         del clip, kwargs
-        if contains_dynamic_syntax(text) and seed is None:
+        if seed is not None:
+            return False
+        if contains_dynamic_syntax(strip_prompt_comments(text)):
+            return float("NaN")
+        if text is None and linked_text_requires_rerun(prompt, unique_id, "text"):
             return float("NaN")
         return False
 
@@ -112,9 +129,14 @@ class PromptLM:
         text: str,
         clip: Any,
         seed: int | None = None,
+        prompt: dict | None = None,
+        unique_id: str | None = None,
         **kwargs: Any,
     ):
-        expanded_text = get_wildcard_service().expand_text(text, seed=seed)
+        del prompt, unique_id
+        expanded_text = get_wildcard_service().expand_text(
+            strip_prompt_comments(text), seed=seed
+        )
 
         trigger_words = []
         for key, value in kwargs.items():
@@ -122,7 +144,11 @@ class PromptLM:
                 trigger_words.append(value)
 
         if trigger_words:
-            prompt = ", ".join(trigger_words + [expanded_text])
+            # A prompt made only of comments expands to an empty string; do
+            # not leave a trailing ", " behind the trigger words.
+            if expanded_text:
+                trigger_words.append(expanded_text)
+            prompt = ", ".join(trigger_words)
         else:
             prompt = expanded_text
 

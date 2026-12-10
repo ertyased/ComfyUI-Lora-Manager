@@ -37,6 +37,7 @@ from .services.websocket_manager import ws_manager
 from .services.example_images_cleanup_service import ExampleImagesCleanupService
 from .middleware.csp_middleware import relax_csp_for_remote_media
 from .middleware.error_middleware import api_json_error
+from .utils.gc_utils import freeze_long_lived_objects, schedule_refreeze
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +196,15 @@ class LoraManager:
     async def _initialize_services(cls):
         """Initialize all services using the ServiceRegistry"""
         try:
+            from .services.first_run_manager import get_first_run_manager
+
+            first_run_manager = get_first_run_manager()
+            # Upgrading users already have a persisted cache snapshot: mark the
+            # first-run gate as completed for them. Must happen before any
+            # scanner is constructed, because construction creates an empty
+            # snapshot file that would masquerade as an existing library.
+            first_run_manager.check_and_mark_upgrade()
+
             # Initialize CivitaiClient first to ensure it's ready for other services
             await ServiceRegistry.get_civitai_client()
 
@@ -217,50 +227,31 @@ class LoraManager:
             from .services.llm_service import LLMService
             await LLMService.get_instance()
 
-            # Initialize scanners in background
-            lora_scanner = await ServiceRegistry.get_lora_scanner()
-            checkpoint_scanner = await ServiceRegistry.get_checkpoint_scanner()
-            embedding_scanner = await ServiceRegistry.get_embedding_scanner()
-
-            # Initialize recipe scanner if needed
-            recipe_scanner = await ServiceRegistry.get_recipe_scanner()
-
-            # Create low-priority initialization tasks
-            init_tasks = [
-                asyncio.create_task(
-                    lora_scanner.initialize_in_background(), name="lora_cache_init"
-                ),
-                asyncio.create_task(
-                    checkpoint_scanner.initialize_in_background(),
-                    name="checkpoint_cache_init",
-                ),
-                asyncio.create_task(
-                    embedding_scanner.initialize_in_background(),
-                    name="embedding_cache_init",
-                ),
-                asyncio.create_task(
-                    recipe_scanner.initialize_in_background(), name="recipe_cache_init"
-                ),
-            ]
+            # Initialize scanners in background. On a fresh install the
+            # first-run gate holds this until the user confirms the welcome
+            # page; FirstRunManager.start_initial_scan() then launches the
+            # same tasks via launch_scanner_initialization().
+            if first_run_manager.is_awaiting_first_scan():
+                logger.info(
+                    "LoRA Manager: awaiting first-run confirmation; scanner "
+                    "initialization deferred until the initial scan is started"
+                )
+            else:
+                await cls.launch_scanner_initialization()
 
             await ExampleImagesMigration.check_and_run_migrations()
-
-            # Schedule post-initialization tasks to run after scanners complete
-            asyncio.create_task(
-                cls._run_post_initialization_tasks(init_tasks), name="post_init_tasks"
-            )
 
             # Startup sweep: purge pending-delete batches that expired during a
             # previous run. Non-blocking (fire-and-forget); purge_expired only
             # removes already-expired batches, so a staged undo that survived a
-            # restart stays restorable. scan_roots=True runs the reconciliation
-            # pass first so leftover batches (the in-process registry is empty
-            # after a restart) are re-discovered on disk. Covers both plugin
-            # and standalone modes (StandaloneLoraManager reuses this
-            # classmethod).
+            # restart stays restorable. The persistent index normally avoids a
+            # model-tree walk; startup falls back to full reconciliation only
+            # once after upgrading, or when that index is missing/corrupt.
+            # Covers both plugin and standalone modes (StandaloneLoraManager
+            # reuses this classmethod).
             pending_delete_service = await get_pending_delete_service()
             asyncio.create_task(
-                pending_delete_service.purge_expired(scan_roots=True),
+                pending_delete_service.purge_expired(startup=True),
                 name="pending_delete_startup_sweep",
             )
 
@@ -274,8 +265,68 @@ class LoraManager:
             )
 
     @classmethod
+    async def launch_scanner_initialization(cls) -> list:
+        """Create the background cache-initialization tasks for every scanner.
+
+        Shared by the normal startup path (``_initialize_services``) and the
+        first-run confirmation flow (``FirstRunManager.start_initial_scan``),
+        so both launch the exact same task set. Also schedules the
+        post-initialization follow-up. Returns the scanner init tasks.
+        """
+        lora_scanner = await ServiceRegistry.get_lora_scanner()
+        checkpoint_scanner = await ServiceRegistry.get_checkpoint_scanner()
+        embedding_scanner = await ServiceRegistry.get_embedding_scanner()
+        other_scanner = await ServiceRegistry.get_other_scanner()
+        # Opt-in but always initialized: an empty-roots scan is trivial, and
+        # without a cache the /workflows page would sit on the initialization
+        # screen forever (even the "feature disabled" empty state needs the
+        # scanner past the initializing check).
+        workflow_scanner = await ServiceRegistry.get_workflow_scanner()
+        wildcard_scanner = await ServiceRegistry.get_wildcard_scanner()
+
+        # Initialize recipe scanner if needed
+        recipe_scanner = await ServiceRegistry.get_recipe_scanner()
+
+        # Create low-priority initialization tasks
+        init_tasks = [
+            asyncio.create_task(
+                lora_scanner.initialize_in_background(), name="lora_cache_init"
+            ),
+            asyncio.create_task(
+                checkpoint_scanner.initialize_in_background(),
+                name="checkpoint_cache_init",
+            ),
+            asyncio.create_task(
+                embedding_scanner.initialize_in_background(),
+                name="embedding_cache_init",
+            ),
+            asyncio.create_task(
+                other_scanner.initialize_in_background(),
+                name="other_cache_init",
+            ),
+            asyncio.create_task(
+                workflow_scanner.initialize_in_background(),
+                name="workflow_cache_init",
+            ),
+            asyncio.create_task(
+                wildcard_scanner.initialize_in_background(),
+                name="wildcard_cache_init",
+            ),
+            asyncio.create_task(
+                recipe_scanner.initialize_in_background(), name="recipe_cache_init"
+            ),
+        ]
+
+        # Schedule post-initialization tasks to run after scanners complete
+        asyncio.create_task(
+            cls._run_post_initialization_tasks(init_tasks), name="post_init_tasks"
+        )
+
+        return init_tasks
+
+    @classmethod
     async def _run_post_initialization_tasks(cls, init_tasks):
-        """Run post-initialization tasks after all scanners complete"""
+        """Finish startup work once every scanner has hydrated its cache."""
         try:
             logger.debug(
                 "LoRA Manager: Waiting for scanner initialization to complete..."
@@ -284,140 +335,18 @@ class LoraManager:
             # Wait for all scanner initialization tasks to complete
             await asyncio.gather(*init_tasks, return_exceptions=True)
 
-            logger.debug(
-                "LoRA Manager: Scanner initialization completed, starting post-initialization tasks..."
-            )
+            # Standalone mode can freeze its hydrated caches to reduce GC scan
+            # time. This is a no-op in ComfyUI plugin mode, where a global
+            # freeze could also pin host model execution graphs (issue #1242).
+            if not freeze_long_lived_objects("cache initialization"):
+                schedule_refreeze("cache initialization")
 
-            # Run post-initialization tasks
-            post_tasks = [
-                asyncio.create_task(
-                    cls._cleanup_backup_files(), name="cleanup_bak_files"
-                ),
-                # Add more post-initialization tasks here as needed
-                # asyncio.create_task(cls._another_post_task(), name='another_task'),
-            ]
-
-            # Run all post-initialization tasks
-            results = await asyncio.gather(*post_tasks, return_exceptions=True)
-
-            # Log results
-            for i, result in enumerate(results):
-                task_name = post_tasks[i].get_name()
-                if isinstance(result, Exception):
-                    logger.error(
-                        f"Post-initialization task '{task_name}' failed: {result}"
-                    )
-                else:
-                    logger.debug(
-                        f"Post-initialization task '{task_name}' completed successfully"
-                    )
-
-            logger.debug("LoRA Manager: All post-initialization tasks completed")
+            logger.debug("LoRA Manager: Scanner initialization completed")
 
         except Exception as e:
             logger.error(
                 f"LoRA Manager: Error in post-initialization tasks: {e}", exc_info=True
             )
-
-    @classmethod
-    async def _cleanup_backup_files(cls):
-        """Clean up .bak files in all model roots"""
-        try:
-            logger.debug("Starting cleanup of .bak files in model directories...")
-
-            # Collect all model roots
-            all_roots = set()
-            all_roots.update(config.loras_roots)
-            all_roots.update(config.base_models_roots or [])
-            all_roots.update(config.embeddings_roots or [])
-
-            total_deleted = 0
-            total_size_freed = 0
-
-            for root_path in all_roots:
-                if not os.path.exists(root_path):
-                    continue
-
-                try:
-                    (
-                        deleted_count,
-                        size_freed,
-                    ) = await cls._cleanup_backup_files_in_directory(root_path)
-                    total_deleted += deleted_count
-                    total_size_freed += size_freed
-
-                    if deleted_count > 0:
-                        logger.debug(
-                            f"Cleaned up {deleted_count} .bak files in {root_path} (freed {size_freed / (1024 * 1024):.2f} MB)"
-                        )
-
-                except Exception as e:
-                    logger.error(f"Error cleaning up .bak files in {root_path}: {e}")
-
-                # Yield control periodically
-                await asyncio.sleep(0.01)
-
-            if total_deleted > 0:
-                logger.debug(
-                    f"Backup cleanup completed: removed {total_deleted} .bak files, freed {total_size_freed / (1024 * 1024):.2f} MB total"
-                )
-            else:
-                logger.debug("Backup cleanup completed: no .bak files found")
-
-        except Exception as e:
-            logger.error(f"Error during backup file cleanup: {e}", exc_info=True)
-
-    @classmethod
-    async def _cleanup_backup_files_in_directory(cls, directory_path: str):
-        """Clean up .bak files in a specific directory recursively
-
-        Args:
-            directory_path: Path to the directory to clean
-
-        Returns:
-            Tuple[int, int]: (number of files deleted, total size freed in bytes)
-        """
-        deleted_count = 0
-        size_freed = 0
-        visited_paths = set()
-
-        def cleanup_recursive(path):
-            nonlocal deleted_count, size_freed
-
-            try:
-                real_path = os.path.realpath(path)
-                if real_path in visited_paths:
-                    return
-                visited_paths.add(real_path)
-
-                with os.scandir(path) as it:
-                    for entry in it:
-                        try:
-                            if entry.is_file(
-                                follow_symlinks=True
-                            ) and entry.name.endswith(".bak"):
-                                file_size = entry.stat().st_size
-                                os.remove(entry.path)
-                                deleted_count += 1
-                                size_freed += file_size
-                                logger.debug(f"Deleted .bak file: {entry.path}")
-
-                            elif entry.is_dir(follow_symlinks=True):
-                                cleanup_recursive(entry.path)
-
-                        except Exception as e:
-                            logger.warning(
-                                f"Could not delete .bak file {entry.path}: {e}"
-                            )
-
-            except Exception as e:
-                logger.error(f"Error scanning directory {path} for .bak files: {e}")
-
-        # Run the recursive cleanup in a thread pool to avoid blocking
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, cleanup_recursive, directory_path)
-
-        return deleted_count, size_freed
 
     @classmethod
     async def _cleanup_example_images_folders(cls):
@@ -462,18 +391,11 @@ class LoraManager:
             # Cancel any in-flight scanner initialization tasks so thread-pool
             # workers (e.g. _initialize_cache_sync) can break out of their loops
             # when the server shuts down (e.g. Ctrl+C on WSL).
-            for name in ("lora_scanner", "checkpoint_scanner", "embedding_scanner"):
+            for name in ("lora_scanner", "checkpoint_scanner", "embedding_scanner", "other_scanner"):
                 scanner = ServiceRegistry.get_service_sync(name)
                 if scanner is not None and hasattr(scanner, "cancel_task"):
                     scanner.cancel_task()
                     logger.debug("LoRA Manager: Cancelled %s", name)
-
-            # Close shared aiohttp sessions to avoid "Unclosed client session" warnings
-            try:
-                from py.routes.handlers.hf_handlers import close_hf_api_session
-                await close_hf_api_session()
-            except Exception as exc:
-                logger.debug("Error closing HF API session: %s", exc)
 
         except Exception as e:
             logger.error(f"Error during cleanup: {e}", exc_info=True)

@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { CONVERTED_TYPE, getNodeFromGraph } from "./utils.js";
+import { CONVERTED_TYPE, getNodeFromGraph, getWidgetSerializedValue } from "./utils.js";
 import { addTagsWidget } from "./tags_widget.js";
 import { getWheelSensitivity } from "./settings.js";
 
@@ -76,6 +76,28 @@ function cloneTag(tag) {
     ...tag,
     items: tag.items.map((item) => ({ ...item })),
   };
+}
+
+function normalizeTriggerGroups(groups) {
+  if (!Array.isArray(groups)) {
+    return null;
+  }
+  return groups
+    .filter((group) => typeof group === "string")
+    .map((group) => group.trim())
+    .filter(Boolean);
+}
+
+function getStoredTriggerGroups(node) {
+  const value = node.triggerGroupsWidget?.value;
+  if (!value) {
+    return null;
+  }
+  try {
+    return normalizeTriggerGroups(JSON.parse(value));
+  } catch {
+    return null;
+  }
 }
 
 function collectHighlightTokens(wordsArray) {
@@ -180,8 +202,8 @@ app.registerExtension({
 
   setup() {
     api.addEventListener("trigger_word_update", (event) => {
-      const { id, graph_id: graphId, message } = event.detail;
-      this.handleTriggerWordUpdate(id, graphId, message);
+      const { id, graph_id: graphId, message, groups } = event.detail;
+      this.handleTriggerWordUpdate(id, graphId, message, groups);
     });
   },
 
@@ -267,20 +289,29 @@ app.registerExtension({
       hiddenWidget.computeSize = () => [0, -4];
       node.originalMessageWidget = hiddenWidget;
 
-      const tagWidgetIndex = node.widgets.indexOf(result.widget);
-      const originalMessageWidgetIndex = node.widgets.indexOf(hiddenWidget);
+      const triggerGroupsWidget = node.addWidget("text", "trigger_groups", "");
+      triggerGroupsWidget.type = CONVERTED_TYPE;
+      triggerGroupsWidget.hidden = true;
+      triggerGroupsWidget.computeSize = () => [0, -4];
+      node.triggerGroupsWidget = triggerGroupsWidget;
+
+      // Restore saved values by widget name rather than position: positional
+      // lookups break (and corrupt unrelated widget values) whenever the
+      // widget layout of a saved workflow drifts from the current one.
       if (node.widgets_values && node.widgets_values.length > 0) {
-        if (tagWidgetIndex >= 0) {
-          const savedValue = node.widgets_values[tagWidgetIndex];
-          if (savedValue) {
-            result.widget.value = Array.isArray(savedValue) ? savedValue : [];
-          }
+        const savedValue = getWidgetSerializedValue(node, "toggle_trigger_words");
+        if (savedValue) {
+          result.widget.value = Array.isArray(savedValue) ? savedValue : [];
         }
-        if (originalMessageWidgetIndex >= 0) {
-          const originalMessage = node.widgets_values[originalMessageWidgetIndex];
-          if (originalMessage) {
-            hiddenWidget.value = originalMessage;
-          }
+        const originalMessage = getWidgetSerializedValue(node, "orinalMessage");
+        if (originalMessage) {
+          hiddenWidget.value = originalMessage;
+        }
+        const triggerGroups = getWidgetSerializedValue(node, "trigger_groups");
+        if (triggerGroups) {
+          triggerGroupsWidget.value = typeof triggerGroups === "string"
+            ? triggerGroups
+            : JSON.stringify(triggerGroups);
         }
       }
 
@@ -293,7 +324,8 @@ app.registerExtension({
             node,
             node.originalMessageWidget.value,
             value,
-            Boolean(strengthAdjustmentWidget?.value)
+            Boolean(strengthAdjustmentWidget?.value),
+            getStoredTriggerGroups(node)
           );
         }
       };
@@ -346,7 +378,8 @@ app.registerExtension({
             node,
             node.originalMessageWidget?.value || "",
             groupModeWidget?.value ?? false,
-            allowStrengthAdjustment
+            allowStrengthAdjustment,
+            getStoredTriggerGroups(node)
           );
         };
       }
@@ -354,50 +387,58 @@ app.registerExtension({
       result.widget.serializeValue = function() {
         const value = this.value || [];
         return value.map((tag) => {
+          // `highlighted` is transient UI state recomputed after load from the
+          // current selection; persisting it makes an untouched workflow
+          // compare dirty against the saved JSON. Strip it on serialize.
+          const { highlighted, ...serializableTag } = tag;
           if (Array.isArray(tag.items)) {
             return {
-              ...tag,
+              ...serializableTag,
               text:
                 tag.strength !== undefined && tag.strength !== null
                   ? `(${tag.text}:${tag.strength.toFixed(2)})`
                   : tag.text,
-              items: tag.items.map((item) => ({ ...item })),
+              items: tag.items.map(({ highlighted: _itemHighlighted, ...item }) => item),
             };
           }
 
           if (tag.strength !== undefined && tag.strength !== null) {
             return {
-              ...tag,
+              ...serializableTag,
               text: `(${tag.text}:${tag.strength.toFixed(2)})`,
             };
           }
 
-          return tag;
+          return serializableTag;
         });
       };
     });
   },
 
-  handleTriggerWordUpdate(id, graphId, message) {
+  handleTriggerWordUpdate(id, graphId, message, groups) {
     const node = getNodeFromGraph(graphId, id);
     if (!node || node.comfyClass !== "TriggerWord Toggle (LoraManager)") {
       console.warn("Node not found or not a TriggerWordToggle:", id);
       return;
     }
 
+    const triggerGroups = normalizeTriggerGroups(groups);
     if (node.originalMessageWidget) {
       node.originalMessageWidget.value = message;
+    }
+    if (node.triggerGroupsWidget) {
+      node.triggerGroupsWidget.value = triggerGroups === null ? "" : JSON.stringify(triggerGroups);
     }
 
     if (node.tagWidget) {
       const groupMode = node.widgets[0] ? node.widgets[0].value : false;
       const allowStrengthAdjustment = Boolean(node.widgets[2]?.value);
       node.tagWidget.allowStrengthAdjustment = allowStrengthAdjustment;
-      this.updateTagsBasedOnMode(node, message, groupMode, allowStrengthAdjustment);
+      this.updateTagsBasedOnMode(node, message, groupMode, allowStrengthAdjustment, triggerGroups);
     }
   },
 
-  updateTagsBasedOnMode(node, message, groupMode, allowStrengthAdjustment = false) {
+  updateTagsBasedOnMode(node, message, groupMode, allowStrengthAdjustment = false, triggerGroups = null) {
     if (!node.tagWidget) {
       return;
     }
@@ -410,11 +451,14 @@ app.registerExtension({
 
     if (groupMode) {
       const existingGroupState = buildGroupState(existingTags, allowStrengthAdjustment);
-      const groups = message.trim()
-        ? (message.includes(",,") ? message.split(/,{2,}/) : [message])
-            .map((group) => group.trim())
-            .filter(Boolean)
-        : [];
+      const structuredGroups = normalizeTriggerGroups(triggerGroups);
+      const groups = structuredGroups !== null
+        ? structuredGroups
+        : message.trim()
+          ? (message.includes(",,") ? message.split(/,{2,}/) : [message])
+              .map((group) => group.trim())
+              .filter(Boolean)
+          : [];
 
       tagArray = groups.map((group) => {
         const existing = consumeQueuedState(existingGroupState, group);

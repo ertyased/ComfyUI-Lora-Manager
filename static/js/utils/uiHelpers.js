@@ -139,9 +139,14 @@ export async function copyToClipboard(text, successMessage = null) {
  * @param {string} type - Toast type (info/success/warning/error)
  * @returns {HTMLElement} The toast element (not yet attached to the DOM)
  */
+// Only these carry styling (icon + accent border). An unknown type is coerced
+// to `info` instead of ending up as a bare `.toast` box — a wrong argument
+// order at a call site used to leak the message itself into the class list.
+const TOAST_TYPES = new Set(['info', 'success', 'warning', 'error', 'copy']);
+
 function createToastElement(message, type) {
   const toast = document.createElement('div');
-  toast.className = `toast toast-${type}`;
+  toast.className = `toast toast-${TOAST_TYPES.has(type) ? type : 'info'}`;
   toast.textContent = message;
   return toast;
 }
@@ -150,7 +155,8 @@ function createToastElement(message, type) {
  * Attach a toast to the shared container, position it, and schedule its
  * dismissal (internal — not exported).
  * @param {HTMLElement} toast - The toast element to display
- * @param {number} durationMs - How long the toast stays visible
+ * @param {number} durationMs - How long the toast stays visible; <= 0 keeps it
+ *   until the returned dismiss function is called
  * @param {Function} [onDismiss] - Optional callback fired once when dismissal begins
  * @returns {Function} Manual dismiss function (idempotent)
  */
@@ -204,7 +210,9 @@ function appendToast(toast, durationMs, onDismiss = null) {
 
   requestAnimationFrame(() => {
     toast.classList.add('show');
-    setTimeout(dismiss, durationMs);
+    if (durationMs > 0) {
+      setTimeout(dismiss, durationMs);
+    }
   });
 
   return dismiss;
@@ -224,6 +232,23 @@ export function showToast(key, params = {}, type = 'info', fallback = null) {
   }
 
   appendToast(toast, duration);
+}
+
+/**
+ * Show a persistent toast with a spinner until the returned dismiss function
+ * is called. Used for operations whose backend work can take several seconds
+ * (e.g. downloading a remote image before setting a LoadImage widget).
+ *
+ * @param {string} message - Already-resolved status text
+ * @returns {Function} Idempotent dismiss function
+ */
+export function showLoadingToast(message) {
+  const toast = document.createElement('div');
+  toast.className = 'toast toast-loading';
+  toast.setAttribute('role', 'status');
+  toast.setAttribute('aria-live', 'polite');
+  toast.textContent = message || 'Loading...';
+  return appendToast(toast, 0);
 }
 
 /**
@@ -309,6 +334,37 @@ export function showActionToast(key, params = {}, type = 'info', options = {}) {
     dismiss();
   });
   toast.append(closeBtn);
+}
+
+/**
+ * Check whether the event target is a text-entry context (input, textarea,
+ * select, or contenteditable) where single-letter shortcuts should be treated
+ * as literal input.
+ * @param {EventTarget|null} target - The DOM event target
+ * @returns {boolean}
+ */
+export function isTypingContext(target) {
+  if (!(target instanceof Element)) return false;
+
+  const tagName = target.tagName?.toLowerCase();
+  return target.isContentEditable || tagName === 'input' || tagName === 'textarea' || tagName === 'select';
+}
+
+/**
+ * Decide whether a download failure means the model is unrecoverable.
+ *
+ * The hash-invalid flag (and the resulting rematch/reconnect candidacy) is
+ * only set when CivitAI explicitly says the model cannot be resolved — never
+ * for transient transport errors (network, 5xx).
+ * @param {*} message - The error message carried by the failed download
+ * @returns {boolean}
+ */
+export function isUnresolvableDownloadError(message) {
+  if (!message) {
+    return false;
+  }
+  const text = String(message).toLowerCase();
+  return /(not found|no longer available|deleted|removed|404|410|gone)/.test(text);
 }
 
 export function restoreFolderFilter() {
@@ -692,6 +748,48 @@ async function fetchWorkflowRegistry() {
   }
 }
 
+/**
+ * Check whether a registry node is excluded from send-to-workflow targets.
+ *
+ * Precedence:
+ *  1. Per-node exclusion (right-click → "Exclude from Send Targets") always wins.
+ *  2. An explicit per-node marker ("Mark as →") exempts the node from the
+ *     global exclusion lists — the user pointed at this exact node.
+ *  3. Global exclusion lists from settings: exact comfy-class matches and
+ *     case-insensitive title substrings.
+ */
+function isNodeExcludedFromSendTargets(node) {
+  if (!node) {
+    return false;
+  }
+  if (node.exclude_send === true) {
+    return true;
+  }
+  if (node.marker_role) {
+    return false;
+  }
+
+  const exclusions = state?.global?.settings?.send_to_workflow_exclusions;
+  if (!exclusions || typeof exclusions !== 'object') {
+    return false;
+  }
+
+  const nodeClasses = Array.isArray(exclusions.node_classes) ? exclusions.node_classes : [];
+  const nodeClass = node.comfy_class || node.type_name;
+  if (nodeClass && nodeClasses.includes(nodeClass)) {
+    return true;
+  }
+
+  const titlePatterns = Array.isArray(exclusions.title_patterns) ? exclusions.title_patterns : [];
+  const title = typeof node.title === 'string' ? node.title.toLowerCase() : '';
+  return titlePatterns.some((pattern) => {
+    if (typeof pattern !== 'string' || !pattern.trim()) {
+      return false;
+    }
+    return title.includes(pattern.trim().toLowerCase());
+  });
+}
+
 function filterRegistryNodes(nodes = {}, predicate) {
   if (typeof nodes !== 'object' || nodes === null) {
     return {};
@@ -699,6 +797,9 @@ function filterRegistryNodes(nodes = {}, predicate) {
 
   return Object.fromEntries(
     Object.entries(nodes).filter(([, node]) => {
+      if (isNodeExcludedFromSendTargets(node)) {
+        return false;
+      }
       try {
         return predicate(node);
       } catch (error) {
@@ -1222,6 +1323,199 @@ export async function sendPromptToWorkflow(promptText, options = {}) {
   return true;
 }
 
+let imageSendInFlight = false;
+
+/**
+ * Send an image to ComfyUI image-input nodes (LoadImage and friends).
+ *
+ * The backend materializes the image into ComfyUI's input directory and
+ * broadcasts a widget update over the existing lm_widget_update channel.
+ *
+ * `source` is either a LoRA Manager URL (example image / preview endpoint) or
+ * a remote CivitAI CDN URL. Recipe images may pass an absolute path instead.
+ *
+ * Marked nodes ("Mark as → Send Image Target") take precedence over
+ * auto-detected image nodes, so a workflow with several LoadImage nodes sends
+ * deterministically to the marked one.
+ *
+ * @param {{url?: string, path?: string}|string} source - Image source
+ * @param {Object} [options] - Optional message overrides
+ * @returns {Promise<boolean>} Whether the send request succeeded
+ */
+export async function sendImageToWorkflow(source, options = {}) {
+  const imageSource = typeof source === 'string' ? { url: source } : source;
+
+  if (!imageSource || (!imageSource.url && !imageSource.path)) {
+    showToast(
+      options.missingSourceMessage
+        || translate('uiHelpers.workflow.imageSourceMissing', {}, 'No image source provided'),
+      {},
+      'warning',
+    );
+    return false;
+  }
+
+  if (state?.global?.settings?.standalone_mode) {
+    showToast('toast.general.cannotInteractStandalone', {}, 'warning');
+    return false;
+  }
+
+  const registry = await fetchWorkflowRegistry();
+  if (!registry) {
+    return false;
+  }
+
+  const registryNodes =
+    registry.nodes && typeof registry.nodes === 'object' ? registry.nodes : {};
+  const imageNodes = filterRegistryNodes(registryNodes, isNodeEnabled);
+  const isTargetableImageNode = (node) => {
+    if (node.capabilities?.has_image_widget !== true) {
+      return false;
+    }
+    // v1 materializes files into ComfyUI's input folder only. Output/temp
+    // image nodes need an annotated widget value and are a follow-up.
+    if (
+      node.capabilities?.image_folder
+      && node.capabilities.image_folder !== 'input'
+    ) {
+      return false;
+    }
+    // A connected image input overrides the widget during execution.
+    return node.capabilities?.image_widget_connected !== true;
+  };
+
+  const imageKeys = Object.keys(imageNodes);
+  const markedKeys = Object.keys(registryNodes).filter(
+    (key) => registryNodes[key]?.marker_role === 'send_image_target',
+  );
+  const autoKeys = imageKeys.filter((key) => isTargetableImageNode(imageNodes[key]));
+
+  // A marked target is an explicit user choice: never fall back to another
+  // image node when the marked one is unusable. Report no targets instead.
+  const targetKeys = markedKeys.length > 0
+    ? markedKeys.filter(
+        (key) => imageNodes[key] && isTargetableImageNode(imageNodes[key]),
+      )
+    : autoKeys;
+
+  if (targetKeys.length === 0) {
+    const defaultHint = translate(
+      'uiHelpers.workflow.noImageTargets',
+      {},
+      'No compatible image targets in the workflow.\nRight-click a Load Image node in ComfyUI → Mark as → Send Image Target',
+    );
+    showToast(options.missingNodesMessage || defaultHint, {}, 'warning');
+    return false;
+  }
+
+  const sendToTargets = async (selectedKeys) => {
+    const selected = Array.isArray(selectedKeys) ? selectedKeys : [];
+    const references = selected
+      .map((nodeKey) => resolveNodeReference(nodeKey, imageNodes))
+      .filter((reference) => reference && reference.node_id !== undefined);
+
+    if (references.length === 0) {
+      showToast(
+        options.missingTargetMessage
+          || translate('uiHelpers.workflow.noTargetNodeSelected', {}, 'No target node selected'),
+        {},
+        'warning',
+      );
+      return false;
+    }
+
+    // A remote image has to be downloaded by the backend before the widget can
+    // be updated; that can take several seconds. Keep a persistent spinner
+    // toast visible and reject duplicate submissions from other entry points.
+    if (imageSendInFlight) {
+      return false;
+    }
+    imageSendInFlight = true;
+
+    let dismissLoading = () => {};
+
+    try {
+      const isRemoteImage =
+        typeof imageSource.url === 'string' && /^https?:\/\//i.test(imageSource.url);
+      const loadingMessage = translate(
+        isRemoteImage
+          ? 'uiHelpers.workflow.imageDownloading'
+          : 'uiHelpers.workflow.imageSending',
+        {},
+        isRemoteImage
+          ? 'Downloading image and sending to workflow...'
+          : 'Sending image to workflow...',
+      );
+      dismissLoading = showLoadingToast(loadingMessage);
+      const response = await fetch('/api/lm/send-image-to-workflow', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          source: imageSource,
+          node_ids: references,
+        }),
+      });
+
+      let result = null;
+      try {
+        result = await response.json();
+      } catch (parseError) {
+        console.warn('LoRA Manager: invalid send-image response', parseError);
+      }
+
+      if (!response.ok || result?.success === false) {
+        throw new Error(result?.error || response.statusText || 'Failed to send image');
+      }
+
+      dismissLoading();
+      showToast(
+        options.successMessage
+          || translate(
+            'uiHelpers.workflow.imageSent',
+            { count: references.length },
+            'Image sent to workflow',
+          ),
+        {},
+        'success',
+      );
+      return true;
+    } catch (error) {
+      console.error('Failed to send image to workflow:', error);
+      dismissLoading();
+      showToast(
+        options.failureMessage
+          || translate(
+            'uiHelpers.workflow.imageSendFailed',
+            { message: error.message },
+            'Failed to send image to workflow',
+          ),
+        {},
+        'error',
+      );
+      return false;
+    } finally {
+      imageSendInFlight = false;
+      dismissLoading();
+    }
+  };
+
+  if (targetKeys.length === 1) {
+    return await sendToTargets(targetKeys);
+  }
+
+  const selectorNodes = Object.fromEntries(
+    targetKeys.map((key) => [key, imageNodes[key]]),
+  );
+  showNodeSelector(selectorNodes, {
+    actionType: translate('uiHelpers.nodeSelector.image', {}, 'Image'),
+    actionMode: translate('uiHelpers.nodeSelector.send', {}, 'Send'),
+    onSend: sendToTargets,
+  });
+  return true;
+}
+
 /**
  * Send generation parameters (seed, steps, cfg, sampler, scheduler) to
  * workflow nodes that have been marked with "Send Gen Params Target".
@@ -1387,6 +1681,11 @@ function showNodeSelector(nodes, options = {}) {
     const iconClass = NODE_TYPE_ICONS[node.type] || 'fas fa-question-circle';
     const bgColor = node.bgcolor || DEFAULT_NODE_COLOR;
     const graphLabel = node.graph_name ? ` (${node.graph_name})` : '';
+    const nodeClass = node.comfy_class || node.type_name || '';
+    const excludeTitle = translate('uiHelpers.nodeSelector.excludeNodeType', {}, 'Never suggest this node type');
+    const excludeButton = nodeClass
+      ? `<button type="button" class="node-item-exclude" data-exclude-class="${nodeClass.replace(/"/g, '&quot;')}" title="${excludeTitle}"><i class="fas fa-eye-slash"></i></button>`
+      : '';
 
     return `
       <div class="node-item" data-node-id="${nodeKey}">
@@ -1394,6 +1693,7 @@ function showNodeSelector(nodes, options = {}) {
           <i class="${iconClass}"></i>
         </div>
         <span>#${node.id}${graphLabel} ${node.title}</span>
+        ${excludeButton}
       </div>
     `;
   }).join('');
@@ -1438,6 +1738,62 @@ function showNodeSelector(nodes, options = {}) {
 }
 
 /**
+ * Add a comfy node class to the send-to-workflow exclusion list (persisted via
+ * settings), then drop matching items from the open node selector.
+ */
+async function excludeNodeClassFromSelector(comfyClass) {
+  if (!comfyClass) {
+    return;
+  }
+
+  const current = state?.global?.settings?.send_to_workflow_exclusions;
+  const updated = {
+    node_classes: Array.isArray(current?.node_classes) ? [...current.node_classes] : [],
+    title_patterns: Array.isArray(current?.title_patterns) ? [...current.title_patterns] : [],
+  };
+  if (!updated.node_classes.includes(comfyClass)) {
+    updated.node_classes.push(comfyClass);
+  }
+
+  try {
+    const response = await fetch('/api/lm/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ send_to_workflow_exclusions: updated }),
+    });
+    const data = await response.json();
+    if (!response.ok || data.success === false) {
+      throw new Error(data?.error || 'Failed to save setting');
+    }
+  } catch (error) {
+    console.error('Failed to save send-to-workflow exclusion:', error);
+    showToast('toast.settings.settingSaveFailed', { message: error.message }, 'error');
+    return;
+  }
+
+  state.global.settings.send_to_workflow_exclusions = updated;
+  showToast('uiHelpers.workflow.nodeTypeExcluded', { type: comfyClass }, 'success');
+
+  // Remove matching candidates from the open selector.
+  const nodes = nodeSelectorState.currentNodes || {};
+  for (const [nodeKey, node] of Object.entries(nodes)) {
+    if ((node.comfy_class || node.type_name) === comfyClass) {
+      delete nodes[nodeKey];
+    }
+  }
+  document.querySelectorAll('#nodeSelector .node-item-exclude').forEach((button) => {
+    if (button.dataset.excludeClass === comfyClass) {
+      button.closest('.node-item')?.remove();
+    }
+  });
+
+  if (Object.keys(nodes).length === 0) {
+    hideNodeSelector();
+    showToast('uiHelpers.workflow.noSupportedNodes', {}, 'warning');
+  }
+}
+
+/**
  * Setup event listeners for node selector using event manager
  * @param {HTMLElement} selector - The selector element
  */
@@ -1458,6 +1814,13 @@ function setupNodeSelectorEvents(selector) {
 
   // Register node selection handler with event manager  
   eventManager.addHandler('click', 'nodeSelector-selection', async (e) => {
+    const excludeButton = e.target.closest('.node-item-exclude');
+    if (excludeButton) {
+      e.stopPropagation();
+      await excludeNodeClassFromSelector(excludeButton.dataset.excludeClass);
+      return true; // Stop propagation
+    }
+
     const nodeItem = e.target.closest('.node-item');
     if (!nodeItem) return false; // Continue with other handlers
 

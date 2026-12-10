@@ -3,7 +3,7 @@ from typing import Any, Dict
 
 import pytest
 
-from py.recipes.parsers.recipe_format import RecipeFormatParser
+from py.recipes.parsers.recipe_format import RecipeFormatParser, strip_recipe_metadata
 from py.config import config
 
 
@@ -26,8 +26,14 @@ class _FakeLoraScanner:
 
 
 class _FakeRecipeScanner:
-    def __init__(self, lora_scanner):
+    def __init__(self, lora_scanner, checkpoints_by_version=None):
         self._lora_scanner = lora_scanner
+        self.checkpoints_by_version = checkpoints_by_version or {}
+        self.checkpoint_version_queries = []
+
+    async def get_local_checkpoint_by_version_id(self, version_id):
+        self.checkpoint_version_queries.append(version_id)
+        return self.checkpoints_by_version.get(int(version_id))
 
 
 async def _noop_metadata_provider():
@@ -109,6 +115,36 @@ async def test_recipe_format_parser_populates_checkpoint(monkeypatch):
     assert checkpoint["file_name"] == "Z_Image_Turbo"
     assert result["base_model"] == "sdxl"
     assert result["model"] == checkpoint
+
+
+@pytest.mark.asyncio
+async def test_recipe_format_parser_base_model_defaults_to_none_when_unknown(monkeypatch):
+    class _FakeScanner:
+        pass
+
+    # No checkpoint and empty base_model -> unknown renders as None (not "")
+    result = await _parse(
+        monkeypatch,
+        {"title": "T", "base_model": "", "loras": [], "gen_params": {}},
+        _FakeScanner(),
+    )
+    assert result["base_model"] is None
+
+    # Missing base_model key behaves the same
+    result = await _parse(
+        monkeypatch,
+        {"title": "T", "loras": [], "gen_params": {}},
+        _FakeScanner(),
+    )
+    assert result["base_model"] is None
+
+    # A real base_model in recipe metadata is kept
+    result = await _parse(
+        monkeypatch,
+        {"title": "T", "base_model": "Illustrious", "loras": [], "gen_params": {}},
+        _FakeScanner(),
+    )
+    assert result["base_model"] == "Illustrious"
 
 
 @pytest.mark.asyncio
@@ -395,3 +431,106 @@ async def test_recipe_format_parser_sha256_less_cache_item_no_keyerror(monkeypat
     lora_entry = result["loras"][0]
     assert lora_entry["existsLocally"] is False
     assert lora_entry["localPath"] is None
+
+
+@pytest.mark.asyncio
+async def test_recipe_format_parser_resolves_local_checkpoint_without_request(monkeypatch):
+    """A checkpoint version id present in the library must not hit CivitAI."""
+
+    async def failing_metadata_provider():
+        class Provider:
+            async def get_model_version_info(self, version_id):
+                raise AssertionError(
+                    f"Unexpected CivitAI lookup for local checkpoint {version_id}"
+                )
+
+            async def get_model_by_hash(self, model_hash):
+                raise AssertionError(
+                    f"Unexpected CivitAI hash lookup for local checkpoint {model_hash}"
+                )
+
+        return Provider()
+
+    monkeypatch.setattr(
+        "py.recipes.parsers.recipe_format.get_default_metadata_provider",
+        failing_metadata_provider,
+    )
+
+    cache_entry = {
+        "file_path": "/models/checkpoints/z_image_turbo.safetensors",
+        "file_name": "z_image_turbo",
+        "model_name": "Z Image",
+        "sha256": "b" * 64,
+        "size": 2048,
+        "base_model": "sdxl",
+        "preview_url": "/models/checkpoints/z_image_turbo.preview.png",
+        "civitai": {"id": 777111, "modelId": 333222, "name": "Turbo"},
+    }
+    scanner = _FakeRecipeScanner(
+        _FakeLoraScanner([]), checkpoints_by_version={777111: cache_entry}
+    )
+    recipe_metadata = {
+        "title": "Local checkpoint recipe",
+        "loras": [],
+        "base_model": "sdxl",
+        "checkpoint": {
+            "modelVersionId": 777111,
+            "modelId": 333222,
+            "name": "Z Image",
+            "version": "Turbo",
+            "hash": "abc123",
+            "type": "checkpoint",
+        },
+        "gen_params": {"steps": 20},
+        "tags": [],
+    }
+
+    result = await RecipeFormatParser().parse_metadata(
+        f"Recipe metadata: {json.dumps(recipe_metadata)}", recipe_scanner=scanner
+    )
+
+    assert scanner.checkpoint_version_queries == [777111]
+
+    checkpoint = result["checkpoint"]
+    assert checkpoint["existsLocally"] is True
+    assert checkpoint["localPath"] == "/models/checkpoints/z_image_turbo.safetensors"
+    assert checkpoint["file_name"] == "z_image_turbo"
+    assert checkpoint["name"] == "Z Image"
+    assert checkpoint["hash"] == "b" * 64
+    assert checkpoint["isDeleted"] is False
+
+
+
+def test_strip_recipe_metadata_removes_appended_marker():
+    original = (
+        "masterpiece, best quality\n"
+        "Negative prompt: lowres\n"
+        "Steps: 20, Sampler: DPM++ 2M Karras, CFG scale: 7, Seed: 123, "
+        "Size: 512x768, Model hash: abc123, Model: foo_v1, Clip skip: 2\n"
+        ' Recipe metadata: {"title": "Saved", "loras": []}'
+    )
+    stripped = strip_recipe_metadata(original)
+
+    assert "Recipe metadata:" not in stripped
+    assert stripped.startswith("masterpiece, best quality")
+    assert "Steps: 20" in stripped
+    assert '{"title": "Saved"}' not in stripped
+
+
+def test_strip_recipe_metadata_returns_input_without_marker():
+    text = "Steps: 20, Sampler: DPM++ 2M Karras, Seed: 1"
+    assert strip_recipe_metadata(text) == text
+
+
+def test_strip_recipe_metadata_empty_when_only_marker():
+    text = ' Recipe metadata: {"title": "Saved"}'
+    assert strip_recipe_metadata(text) == ""
+
+
+def test_strip_recipe_metadata_handles_multiline_json_marker():
+    original = (
+        "Steps: 20, Sampler: DPM++ 2M Karras, Seed: 1\n"
+        ' Recipe metadata: {"title": "Saved", "loras": [{"name": "a", "hash": "h"}]}'
+    )
+    stripped = strip_recipe_metadata(original)
+    assert stripped == "Steps: 20, Sampler: DPM++ 2M Karras, Seed: 1"

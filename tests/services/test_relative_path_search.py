@@ -49,9 +49,148 @@ async def test_search_relative_paths_supports_multiple_tokens():
 
     matching = await service.search_relative_paths("flux detail")
 
+    # Folder grouping takes precedence over cross-folder relevance:
+    # the "detail" folder sorts before "flux" alphabetically.
     assert matching == [
-        f"flux{os.sep}detail-model.safetensors",
         f"detail{os.sep}flux-trained.safetensors",
+        f"flux{os.sep}detail-model.safetensors",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_relative_paths_accepts_pasted_filename_with_extension():
+    """A filename copied from the file manager includes the extension."""
+    scanner = FakeScanner(
+        [
+            {"file_path": "/models/flux/detail-model.safetensors"},
+            {"file_path": "/models/flux/other-model.safetensors"},
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    matching = await service.search_relative_paths("detail-model.safetensors")
+
+    assert matching == [f"flux{os.sep}detail-model.safetensors"]
+
+
+@pytest.mark.asyncio
+async def test_search_relative_paths_strips_extension_from_each_token():
+    scanner = FakeScanner(
+        [
+            {"file_path": "/models/[Anima Base] Style-Crisisbeat.safetensors"},
+            {"file_path": "/models/[Anima Base] Other.safetensors"},
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    matching = await service.search_relative_paths(
+        "[Anima Base] Style-Crisisbeat.safetensors"
+    )
+
+    assert matching == [f"[Anima Base] Style-Crisisbeat.safetensors"]
+
+
+@pytest.mark.asyncio
+async def test_search_relative_paths_strips_extension_from_exclude_tokens():
+    scanner = FakeScanner(
+        [
+            {"file_path": "/models/flux/detail.safetensors"},
+            {"file_path": "/models/flux/detail-old.ckpt"},
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    matching = await service.search_relative_paths("detail -old.ckpt")
+
+    assert matching == [f"flux{os.sep}detail.safetensors"]
+
+
+@pytest.mark.asyncio
+async def test_search_relative_paths_extension_only_query_matches_nothing():
+    scanner = FakeScanner(
+        [
+            {"file_path": "/models/flux/detail.safetensors"},
+            {"file_path": "/models/flux/other.safetensors"},
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    assert await service.search_relative_paths(".safetensors") == []
+
+
+@pytest.mark.asyncio
+async def test_search_relative_paths_groups_by_folder_alphabetically():
+    """Same-folder entries cluster together; folders sort alphabetically."""
+    scanner = FakeScanner(
+        [
+            {"file_path": "/models/zeta/model-z1.safetensors"},
+            {"file_path": "/models/alpha/model-a1.safetensors"},
+            {"file_path": "/models/zeta/model-z2.safetensors"},
+            {"file_path": "/models/alpha/model-a2.safetensors"},
+            {"file_path": "/models/model-root.safetensors"},
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    matching = await service.search_relative_paths("model")
+
+    assert matching == [
+        # Root-level files (empty folder) come first
+        "model-root.safetensors",
+        f"alpha{os.sep}model-a1.safetensors",
+        f"alpha{os.sep}model-a2.safetensors",
+        f"zeta{os.sep}model-z1.safetensors",
+        f"zeta{os.sep}model-z2.safetensors",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_relative_paths_relevance_within_folder_group():
+    """Within a folder group, the relevance ordering still applies."""
+    scanner = FakeScanner(
+        [
+            {"file_path": "/models/flux/x-detail-model.safetensors"},
+            {"file_path": "/models/flux/detail-model.safetensors"},
+            {"file_path": "/models/flux/a-very-long-detail-model-name.safetensors"},
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    matching = await service.search_relative_paths("flux detail")
+
+    assert matching == [
+        # Prefix hit on the full path wins
+        f"flux{os.sep}detail-model.safetensors",
+        # Then earliest match position, then shorter path
+        f"flux{os.sep}x-detail-model.safetensors",
+        f"flux{os.sep}a-very-long-detail-model-name.safetensors",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_relative_paths_nested_folders_sort_naturally():
+    scanner = FakeScanner(
+        [
+            {"file_path": "/models/styles/anime/model-b.safetensors"},
+            {"file_path": "/models/styles/model-a.safetensors"},
+            {"file_path": "/models/other/model-c.safetensors"},
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    matching = await service.search_relative_paths("model")
+
+    assert matching == [
+        f"other{os.sep}model-c.safetensors",
+        f"styles{os.sep}model-a.safetensors",
+        f"styles{os.sep}anime{os.sep}model-b.safetensors",
     ]
 
 
@@ -379,3 +518,167 @@ async def test_search_relative_paths_no_filters_regression():
         f"flux{os.sep}detail-model.safetensors",
     ]
 
+
+@pytest.mark.asyncio
+async def test_search_relative_path_matches_returns_library_titles():
+    scanner = FakeScanner(
+        [
+            {
+                "file_path": "/models/portraits/8f3c1a9d2b7e4f60.safetensors",
+                "model_name": "Golden Hour Portrait",
+            },
+            {
+                "file_path": "/models/styles/watercolour_wash.safetensors",
+                "model_name": "Watercolour Wash",
+            },
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    matches = await service.search_relative_path_matches(
+        "golden", match_model_name=True
+    )
+
+    assert matches == [
+        {
+            "relative_path": f"portraits{os.sep}8f3c1a9d2b7e4f60.safetensors",
+            "model_name": "Golden Hour Portrait",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_title_matching_is_opt_in():
+    scanner = FakeScanner(
+        [
+            {
+                "file_path": "/models/portraits/8f3c1a9d2b7e4f60.safetensors",
+                "model_name": "Golden Hour Portrait",
+            }
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    assert await service.search_relative_path_matches("golden") == []
+    assert await service.search_relative_paths("golden") == []
+
+
+@pytest.mark.asyncio
+async def test_title_only_matches_rank_after_every_path_match():
+    """Title matches append; they never reorder or hide filename results."""
+    scanner = FakeScanner(
+        [
+            {
+                "file_path": "/models/zz-first/portrait-helper.safetensors",
+                "model_name": "Unrelated Helper",
+            },
+            {
+                "file_path": "/models/a-early/portrait-base.safetensors",
+                "model_name": "Base Model",
+            },
+            {
+                "file_path": "/models/styles/random-blend.safetensors",
+                "model_name": "Portrait Master",
+            },
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    matches = await service.search_relative_path_matches(
+        "portrait", match_model_name=True
+    )
+
+    # Path matches keep their folder-group order even though the title-only
+    # entry lives in a folder ("portraits") that sorts before "zz-first".
+    assert [match["relative_path"] for match in matches] == [
+        f"a-early{os.sep}portrait-base.safetensors",
+        f"zz-first{os.sep}portrait-helper.safetensors",
+        f"styles{os.sep}random-blend.safetensors",
+    ]
+    assert matches[2]["model_name"] == "Portrait Master"
+
+
+@pytest.mark.asyncio
+async def test_title_matching_honours_exclude_tokens():
+    scanner = FakeScanner(
+        [
+            {
+                "file_path": "/models/portraits/random-blend.safetensors",
+                "model_name": "Golden Hour Portrait",
+            }
+        ],
+        ["/models"],
+    )
+    service = DummyService("stub", scanner, BaseModelMetadata)
+
+    assert (
+        await service.search_relative_path_matches(
+            "golden -hour", match_model_name=True
+        )
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_active_filtered_models_reuse_the_manager_page_filters():
+    from py.services.active_filters_store import ActiveFiltersStore
+
+    ActiveFiltersStore.reset_instance()
+    try:
+        ActiveFiltersStore.get_instance().set_filters(
+            "lora",
+            {
+                "activeFolder": "characters",
+                "recursiveSearch": True,
+                "filters": {"baseModel": ["Flux"]},
+            },
+        )
+        scanner = FakeScanner(
+            [
+                {
+                    "file_name": "astral.safetensors",
+                    "folder": "characters",
+                    "base_model": "Flux",
+                },
+                {
+                    "file_name": "legacy.safetensors",
+                    "folder": "characters",
+                    "base_model": "SD 1.5",
+                },
+                {
+                    "file_name": "styles.safetensors",
+                    "folder": "styles",
+                    "base_model": "Flux",
+                },
+            ],
+            ["/models"],
+        )
+        service = DummyService("lora", scanner, BaseModelMetadata)
+
+        models = await service.get_active_filtered_models()
+
+        assert [model["file_name"] for model in models] == ["astral.safetensors"]
+    finally:
+        ActiveFiltersStore.reset_instance()
+
+
+@pytest.mark.asyncio
+async def test_active_filtered_models_without_stored_state_returns_everything():
+    from py.services.active_filters_store import ActiveFiltersStore
+
+    ActiveFiltersStore.reset_instance()
+    scanner = FakeScanner(
+        [
+            {"file_name": "one.safetensors", "folder": "a", "base_model": "Flux"},
+            {"file_name": "two.safetensors", "folder": "b", "base_model": "SD 1.5"},
+        ],
+        ["/models"],
+    )
+    service = DummyService("lora", scanner, BaseModelMetadata)
+
+    models = await service.get_active_filtered_models()
+
+    assert [model["file_name"] for model in models] == ["one.safetensors", "two.safetensors"]

@@ -24,6 +24,7 @@ vi.mock('../../../static/js/state/index.js', () => {
         },
         createDefaultSettings: () => ({
             language: 'en',
+            default_other_roots: {},
         }),
     };
 });
@@ -37,6 +38,8 @@ vi.mock('../../../static/js/utils/constants.js', () => ({
     DEFAULT_PATH_TEMPLATES: {},
     MAPPABLE_BASE_MODELS: [],
     PATH_TEMPLATE_PLACEHOLDERS: {},
+    FILENAME_TEMPLATE_PLACEHOLDERS: [],
+    DEFAULT_FILENAME_TEMPLATES: { lora: '', checkpoint: '', embedding: '' },
     DEFAULT_PRIORITY_TAG_CONFIG: {
         lora: 'character, style',
         checkpoint: 'base, guide',
@@ -61,10 +64,9 @@ vi.mock('../../../static/js/components/shared/ModelCard.js', () => ({
 }));
 
 import { SettingsManager } from '../../../static/js/managers/SettingsManager.js';
+import { bannerService } from '../../../static/js/managers/BannerService.js';
 import { showToast } from '../../../static/js/utils/uiHelpers.js';
 import { state } from '../../../static/js/state/index.js';
-
-const originalLocation = window.location;
 
 const createManager = () => {
     state.global.settings = {};
@@ -83,13 +85,6 @@ const createManager = () => {
     return manager;
 };
 
-const appendLibrarySelect = () => {
-    const select = document.createElement('select');
-    select.id = 'librarySelect';
-    document.body.appendChild(select);
-    return select;
-};
-
 beforeEach(() => {
     document.body.innerHTML = '';
     vi.clearAllMocks();
@@ -98,12 +93,6 @@ beforeEach(() => {
 afterEach(() => {
     vi.useRealTimers();
     delete global.fetch;
-    delete document.hidden;
-    Object.defineProperty(window, 'location', {
-        value: originalLocation,
-        configurable: true,
-        writable: true,
-    });
 });
 
 describe('SettingsManager root selects', () => {
@@ -218,107 +207,7 @@ describe('SettingsManager root selects', () => {
     );
 });
 
-describe('SettingsManager library controls', () => {
-    it('loads libraries and populates the select', async () => {
-        const manager = createManager();
-        const select = appendLibrarySelect();
-
-        global.fetch = vi.fn().mockResolvedValue({
-            ok: true,
-            json: async () => ({
-                success: true,
-                libraries: {
-                    beta: { display_name: 'Beta' },
-                    alpha: { metadata: { display_name: 'Alpha' } },
-                },
-                active_library: 'beta',
-            }),
-        });
-
-        await manager.loadLibraries();
-
-        expect(manager.availableLibraries).toEqual({
-            beta: { display_name: 'Beta' },
-            alpha: { metadata: { display_name: 'Alpha' } },
-        });
-        expect(manager.activeLibrary).toBe('beta');
-        expect(select.options).toHaveLength(2);
-        expect(Array.from(select.options).map(option => option.value)).toEqual([
-            'alpha',
-            'beta',
-        ]);
-        expect(select.value).toBe('beta');
-        expect(select.disabled).toBe(false);
-    });
-
-    it('handles load errors by disabling the select and showing a toast', async () => {
-        const manager = createManager();
-        const select = appendLibrarySelect();
-
-        global.fetch = vi.fn().mockResolvedValue({
-            ok: false,
-            status: 500,
-        });
-
-        await manager.loadLibraries();
-
-        expect(select.options).toHaveLength(1);
-        expect(select.options[0].value).toBe('');
-        expect(select.disabled).toBe(true);
-        expect(manager.availableLibraries).toEqual({});
-        expect(manager.activeLibrary).toBe('');
-        expect(showToast).toHaveBeenCalledWith(
-            'toast.settings.libraryLoadFailed',
-            expect.objectContaining({ message: 'Failed to fetch library registry' }),
-            'error',
-        );
-    });
-
-    it('activates a newly selected library and reloads the page', async () => {
-        const manager = createManager();
-        const select = appendLibrarySelect();
-        select.appendChild(new Option('Alpha', 'alpha'));
-        select.appendChild(new Option('Beta', 'beta'));
-        select.value = 'beta';
-        manager.activeLibrary = 'alpha';
-
-        Object.defineProperty(document, 'hidden', {
-            value: false,
-            configurable: true,
-        });
-
-        const reloadMock = vi.fn();
-        Object.defineProperty(window, 'location', {
-            value: { reload: reloadMock },
-            configurable: true,
-        });
-
-        const activateSpy = vi
-            .spyOn(manager, 'activateLibrary')
-            .mockResolvedValue({ success: true, active_library: 'beta' });
-
-        await manager.handleLibraryChange();
-
-        expect(activateSpy).toHaveBeenCalledWith('beta');
-        expect(reloadMock).toHaveBeenCalledTimes(1);
-        expect(select.disabled).toBe(false);
-    });
-
-    it('ignores changes when selecting the active library', async () => {
-        const manager = createManager();
-        const select = appendLibrarySelect();
-        select.appendChild(new Option('Alpha', 'alpha'));
-        select.value = 'alpha';
-        manager.activeLibrary = 'alpha';
-
-        const activateSpy = vi.spyOn(manager, 'activateLibrary');
-
-        await manager.handleLibraryChange();
-
-        expect(select.value).toBe('alpha');
-        expect(activateSpy).not.toHaveBeenCalled();
-    });
-
+describe('SettingsManager library settings', () => {
     it('loads recipes_path into the settings input', async () => {
         const manager = createManager();
         const input = document.createElement('input');
@@ -357,7 +246,6 @@ describe('SettingsManager library controls', () => {
 
         vi.spyOn(manager, 'loadMetadataArchiveSettings').mockResolvedValue();
         vi.spyOn(manager, 'loadBackupSettings').mockResolvedValue();
-        vi.spyOn(manager, 'loadLibraries').mockResolvedValue();
         vi.spyOn(manager, 'loadLoraRoots').mockResolvedValue();
         vi.spyOn(manager, 'loadCheckpointRoots').mockResolvedValue();
         vi.spyOn(manager, 'loadUnetRoots').mockResolvedValue();
@@ -469,7 +357,6 @@ describe('SettingsManager library controls', () => {
 
         vi.spyOn(manager, 'loadMetadataArchiveSettings').mockResolvedValue();
         vi.spyOn(manager, 'loadBackupSettings').mockResolvedValue();
-        vi.spyOn(manager, 'loadLibraries').mockResolvedValue();
         vi.spyOn(manager, 'loadLoraRoots').mockResolvedValue();
         vi.spyOn(manager, 'loadCheckpointRoots').mockResolvedValue();
         vi.spyOn(manager, 'loadUnetRoots').mockResolvedValue();
@@ -499,6 +386,390 @@ describe('SettingsManager library controls', () => {
         manager.updateExampleImagesOpenSettingsVisibility();
         expect(document.getElementById('exampleImagesLocalRootSetting').style.display).toBe('none');
         expect(document.getElementById('exampleImagesUriTemplateSetting').style.display).toBe('none');
+    });
+});
+
+describe('SettingsManager other-model root selects', () => {
+    const appendOtherRootSelects = (...subTypes) => {
+        const selects = {};
+        subTypes.forEach((subType) => {
+            const select = document.createElement('select');
+            select.dataset.otherRootSubtype = subType;
+            document.body.appendChild(select);
+            selects[subType] = select;
+        });
+        return selects;
+    };
+
+    describe('loadOtherRoots', () => {
+        it('populates each sub_type select from the grouped roots and preselects defaults', async () => {
+            const manager = createManager();
+            const selects = appendOtherRootSelects('vae', 'upscaler');
+            selects.vae.disabled = true;
+
+            state.global.settings = {
+                default_other_roots: { vae: '/models/vae-b' },
+            };
+
+            global.fetch = vi.fn().mockResolvedValue({
+                ok: true,
+                json: async () => ({
+                    success: true,
+                    roots_by_subtype: {
+                        vae: ['/models/vae-a', '/models/vae-b'],
+                        upscaler: ['/models/upscale'],
+                    },
+                }),
+            });
+
+            await manager.loadOtherRoots();
+
+            expect(global.fetch).toHaveBeenCalledWith('/api/lm/other/roots_by_subtype');
+            expect(Array.from(selects.vae.options).map(o => o.value)).toEqual([
+                '/models/vae-a',
+                '/models/vae-b',
+            ]);
+            expect(selects.vae.value).toBe('/models/vae-b');
+            expect(selects.vae.disabled).toBe(false);
+            expect(Array.from(selects.upscaler.options).map(o => o.value)).toEqual([
+                '/models/upscale',
+            ]);
+            // No configured default: first root wins
+            expect(selects.upscaler.value).toBe('/models/upscale');
+            expect(showToast).not.toHaveBeenCalled();
+        });
+
+        it('shows a placeholder on selects whose sub_type has no roots', async () => {
+            const manager = createManager();
+            const selects = appendOtherRootSelects('vae', 'controlnet');
+
+            global.fetch = vi.fn().mockResolvedValue({
+                ok: true,
+                json: async () => ({
+                    success: true,
+                    roots_by_subtype: { vae: ['/models/vae-a'] },
+                }),
+            });
+
+            await manager.loadOtherRoots();
+
+            expect(selects.controlnet.options).toHaveLength(1);
+            expect(selects.controlnet.options[0].value).toBe('');
+            expect(selects.controlnet.options[0].textContent).toBe('No Default');
+            expect(selects.controlnet.disabled).toBe(true);
+            expect(selects.vae.disabled).toBe(false);
+            expect(showToast).not.toHaveBeenCalled();
+        });
+
+        it('shows an error toast and placeholders when the request fails', async () => {
+            const manager = createManager();
+            const selects = appendOtherRootSelects('vae', 'upscaler');
+
+            global.fetch = vi.fn().mockResolvedValue({
+                ok: false,
+                status: 500,
+            });
+
+            await manager.loadOtherRoots();
+
+            expect(selects.vae.disabled).toBe(true);
+            expect(selects.upscaler.disabled).toBe(true);
+            expect(showToast).toHaveBeenCalledWith(
+                'toast.settings.otherRootsFailed',
+                expect.objectContaining({ message: expect.any(String) }),
+                'error',
+            );
+        });
+
+        it('does not call the API when no sub_type selects exist', async () => {
+            const manager = createManager();
+            global.fetch = vi.fn();
+
+            await manager.loadOtherRoots();
+
+            expect(global.fetch).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('updateOtherModelsControls', () => {
+        const appendToggles = (...subTypes) => {
+            const container = document.createElement('div');
+            container.id = 'otherSubTypeToggles';
+            document.body.appendChild(container);
+            subTypes.forEach((subType) => {
+                const input = document.createElement('input');
+                input.type = 'checkbox';
+                input.value = subType;
+                input.dataset.otherSubtypeToggle = subType;
+                container.appendChild(input);
+            });
+            return container;
+        };
+
+        it('disables every toggle and select while the feature is off', () => {
+            const manager = createManager();
+            const container = appendToggles('vae', 'upscaler');
+            const selects = appendOtherRootSelects('vae', 'upscaler');
+
+            state.global.settings = {
+                enable_other_models: false,
+                enabled_other_sub_types: ['vae'],
+            };
+
+            manager.updateOtherModelsControls();
+
+            const vaeToggle = document.querySelector('[data-other-subtype-toggle="vae"]');
+            const upscalerToggle = document.querySelector('[data-other-subtype-toggle="upscaler"]');
+            expect(vaeToggle.checked).toBe(true);
+            expect(upscalerToggle.checked).toBe(false);
+            expect(vaeToggle.disabled).toBe(true);
+            expect(upscalerToggle.disabled).toBe(true);
+            expect(selects.vae.disabled).toBe(true);
+            expect(selects.upscaler.disabled).toBe(true);
+            expect(container.classList.contains('is-disabled')).toBe(true);
+        });
+
+        it('leaves enabled sub_types interactive and disables the rest', () => {
+            const manager = createManager();
+            const container = appendToggles('vae', 'upscaler');
+            const selects = appendOtherRootSelects('vae', 'upscaler');
+
+            state.global.settings = {
+                enable_other_models: true,
+                enabled_other_sub_types: ['vae'],
+            };
+
+            manager.updateOtherModelsControls();
+
+            const vaeToggle = document.querySelector('[data-other-subtype-toggle="vae"]');
+            const upscalerToggle = document.querySelector('[data-other-subtype-toggle="upscaler"]');
+            expect(vaeToggle.disabled).toBe(false);
+            expect(upscalerToggle.disabled).toBe(false);
+            expect(selects.vae.disabled).toBe(false);
+            expect(selects.upscaler.disabled).toBe(true);
+            expect(container.classList.contains('is-disabled')).toBe(false);
+        });
+
+        it('restores the master toggle checked state from settings', () => {
+            const manager = createManager();
+            const masterToggle = document.createElement('input');
+            masterToggle.type = 'checkbox';
+            masterToggle.id = 'enableOtherModels';
+            document.body.appendChild(masterToggle);
+
+            state.global.settings = { enable_other_models: true };
+            manager.updateOtherModelsControls();
+            expect(masterToggle.checked).toBe(true);
+
+            state.global.settings = { enable_other_models: false };
+            manager.updateOtherModelsControls();
+            expect(masterToggle.checked).toBe(false);
+        });
+
+        it('persists the checked sub_types as the whole allow-list', async () => {
+            const manager = createManager();
+            appendToggles('vae', 'upscaler', 'controlnet');
+            document.querySelector('[data-other-subtype-toggle="vae"]').checked = true;
+            document.querySelector('[data-other-subtype-toggle="controlnet"]').checked = true;
+
+            state.global.settings = {
+                enable_other_models: true,
+                enabled_other_sub_types: [],
+            };
+            const saveSpy = vi.spyOn(manager, 'saveSetting').mockResolvedValue();
+            const loadSpy = vi.spyOn(manager, 'loadOtherRoots').mockResolvedValue();
+
+            await manager.saveEnabledOtherSubTypes();
+
+            expect(saveSpy).toHaveBeenCalledWith('enabled_other_sub_types', [
+                'vae',
+                'controlnet',
+            ]);
+            expect(loadSpy).toHaveBeenCalled();
+            expect(showToast).toHaveBeenCalledWith(
+                'toast.settings.settingsUpdated',
+                expect.objectContaining({ setting: 'other model types' }),
+                'success',
+            );
+        });
+    });
+
+    describe('saveOtherRootSetting', () => {
+        it('read-modify-writes the default_other_roots dict and posts it whole', async () => {
+            const manager = createManager();
+            state.global.settings = {
+                default_other_roots: { vae: '/models/vae-a' },
+            };
+
+            global.fetch = vi.fn().mockResolvedValue({
+                ok: true,
+                json: async () => ({ success: true }),
+            });
+
+            await manager.saveOtherRootSetting('upscaler', '/models/upscale');
+
+            expect(state.global.settings.default_other_roots).toEqual({
+                vae: '/models/vae-a',
+                upscaler: '/models/upscale',
+            });
+            expect(global.fetch).toHaveBeenCalledWith('/api/lm/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    default_other_roots: {
+                        vae: '/models/vae-a',
+                        upscaler: '/models/upscale',
+                    },
+                }),
+            });
+            expect(showToast).toHaveBeenCalledWith(
+                'toast.settings.settingsUpdated',
+                expect.objectContaining({ setting: expect.any(String) }),
+                'success',
+            );
+        });
+
+        it('removes the sub_type key when the value is empty', async () => {
+            const manager = createManager();
+            state.global.settings = {
+                default_other_roots: { vae: '/models/vae-a' },
+            };
+
+            global.fetch = vi.fn().mockResolvedValue({
+                ok: true,
+                json: async () => ({ success: true }),
+            });
+
+            await manager.saveOtherRootSetting('vae', '');
+
+            expect(state.global.settings.default_other_roots).toEqual({});
+            expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toEqual({
+                default_other_roots: {},
+            });
+        });
+
+        it('shows an error toast when the backend save fails', async () => {
+            const manager = createManager();
+            state.global.settings = { default_other_roots: {} };
+
+            global.fetch = vi.fn().mockResolvedValue({
+                ok: false,
+                status: 500,
+            });
+
+            await manager.saveOtherRootSetting('vae', '/models/vae-a');
+
+            expect(showToast).toHaveBeenCalledWith(
+                'toast.settings.settingSaveFailed',
+                expect.objectContaining({ message: expect.any(String) }),
+                'error',
+            );
+        });
+    });
+});
+
+describe('SettingsManager Other Models nav and banner sync', () => {
+    it('shows or hides the Other Models nav entry', () => {
+        const manager = createManager();
+        const navItem = document.createElement('a');
+        navItem.id = 'otherNavItem';
+        document.body.appendChild(navItem);
+
+        manager.updateOtherModelsNavVisibility(false);
+        expect(navItem.classList.contains('nav-item--hidden')).toBe(true);
+
+        manager.updateOtherModelsNavVisibility(true);
+        expect(navItem.classList.contains('nav-item--hidden')).toBe(false);
+    });
+
+    it('keeps the hamburger menu copy of an opt-in entry in sync', () => {
+        const manager = createManager();
+        const navItem = document.createElement('a');
+        navItem.id = 'workflowsNavItem';
+        const menuItem = document.createElement('a');
+        menuItem.className = 'dropdown-item hamburger-nav-item';
+        menuItem.dataset.navKey = 'workflows';
+        document.body.append(navItem, menuItem);
+
+        manager.updateWorkflowsNavVisibility(false);
+        expect(navItem.classList.contains('nav-item--hidden')).toBe(true);
+        expect(menuItem.hidden).toBe(true);
+
+        manager.updateWorkflowsNavVisibility(true);
+        expect(navItem.classList.contains('nav-item--hidden')).toBe(false);
+        expect(menuItem.hidden).toBe(false);
+    });
+
+    it('drops the announcement banner only when enabling', () => {
+        const manager = createManager();
+        const spy = vi
+            .spyOn(bannerService, 'removeOtherModelsAnnouncement')
+            .mockImplementation(() => {});
+
+        manager.removeOtherModelsAnnouncement(false);
+        expect(spy).not.toHaveBeenCalled();
+
+        manager.removeOtherModelsAnnouncement(true);
+        expect(spy).toHaveBeenCalledTimes(1);
+
+        spy.mockRestore();
+    });
+});
+
+describe('SettingsManager workflow template visibility', () => {
+    const appendWorkflowControls = () => {
+        const toggle = document.createElement('input');
+        toggle.id = 'enableWorkflows';
+        toggle.type = 'checkbox';
+
+        const pathGroup = document.createElement('div');
+        pathGroup.id = 'workflowPathSetting';
+
+        // Settings > Organization row for the workflow download path template.
+        const templateGroup = document.createElement('div');
+        templateGroup.id = 'workflowPathTemplateSetting';
+
+        const input = document.createElement('input');
+        input.id = 'workflowPath';
+
+        document.body.append(toggle, pathGroup, templateGroup, input);
+    };
+
+    it('keeps the workflow download template hidden while workflow management is off', () => {
+        const manager = createManager();
+        appendWorkflowControls();
+        state.global.settings.enable_workflows = false;
+
+        manager.updateWorkflowsControls();
+
+        expect(document.getElementById('workflowPathTemplateSetting').style.display).toBe('none');
+        expect(document.getElementById('workflowPathSetting').style.display).toBe('none');
+        expect(document.getElementById('enableWorkflows').checked).toBe(false);
+    });
+
+    it('shows the workflow download template once workflow management is enabled', () => {
+        const manager = createManager();
+        appendWorkflowControls();
+        state.global.settings.enable_workflows = true;
+        state.global.settings.workflow_path = '/library/workflows';
+
+        manager.updateWorkflowsControls();
+
+        expect(document.getElementById('workflowPathTemplateSetting').style.display).toBe('');
+        expect(document.getElementById('workflowPathSetting').style.display).toBe('');
+        expect(document.getElementById('enableWorkflows').checked).toBe(true);
+        expect(document.getElementById('workflowPath').value).toBe('/library/workflows');
+    });
+
+    it('previews workflow templates with a workflow artifact name', () => {
+        const manager = createManager();
+        const preview = document.createElement('div');
+        preview.id = 'workflowPreview';
+        document.body.appendChild(preview);
+
+        manager.updateTemplatePreview('workflow', '{base_model}');
+
+        expect(preview.textContent).toBe('Flux.1 D/workflow-name.json');
     });
 });
 

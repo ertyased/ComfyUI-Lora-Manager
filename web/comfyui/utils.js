@@ -1,6 +1,9 @@
 export const CONVERTED_TYPE = 'converted-widget';
 import { app } from "../../scripts/app.js";
 import { AutoComplete } from "./autocomplete.js";
+import { lmUrl } from "./base_path.js";
+import { getLoraNodeAdapter } from "./lora_node_adapter_registry.js";
+import { parseLbwSyntax } from "./lora_block_weight.js";
 
 const ROOT_GRAPH_ID = "root";
 
@@ -188,6 +191,165 @@ export function chainCallback(object, property, callback) {
 }
 
 /**
+ * Find a `mode` accessor (getter/setter) on the node's prototype chain.
+ * Since ComfyUI frontend 1.53, `LGraphNode.mode` is a prototype accessor
+ * backed by the node's shell state (`node._state.mode`); on legacy frontends
+ * `mode` is a plain data property on the instance and no accessor exists.
+ */
+function findModeAccessor(node) {
+  let proto = Object.getPrototypeOf(node);
+  while (proto && proto !== Object.prototype) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, "mode");
+    if (descriptor && (descriptor.get || descriptor.set)) {
+      return descriptor;
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return null;
+}
+
+/**
+ * True when the frontend tracks `mode` in node shell state (ComfyUI frontend
+ * 1.53+) instead of keeping a plain data property on the node.
+ *
+ * Such frontends announce every mode write on the graph event bus
+ * (`node:property:changed`), so mode changes can be observed there without
+ * touching the node's `mode` property at all. Prefer that over
+ * {@link interceptModeChange}, which has to redefine `mode` to see writes on
+ * legacy frontends.
+ *
+ * @param {Object} node - The litegraph node instance
+ * @returns {boolean}
+ */
+export function hasTrackedNodeMode(node) {
+  return Boolean(node) && findModeAccessor(node) !== null;
+}
+
+/**
+ * Observe node mode changes (Always/Never/On Trigger/Bypass) without
+ * breaking the frontend's own `mode` property.
+ *
+ * Since ComfyUI frontend 1.53, `mode` is a prototype accessor backed by
+ * shell state and serialization reads that state directly. Redefining `mode`
+ * on the instance would shadow the prototype setter, so bypass/mute never
+ * reaches the serialized workflow and silently reverts to Always on reload.
+ * When a prototype accessor exists we delegate to it and only observe the
+ * change; on legacy frontends we keep the value in a closure as before.
+ *
+ * An accessor another extension already installed on the instance is chained
+ * rather than replaced: overwriting it would silently disable that extension's
+ * own mode handling.
+ *
+ * Multiple listeners can be registered on the same node; the accessor is
+ * intercepted only once and every change is broadcast to all listeners.
+ *
+ * @param {Object} node - The litegraph node instance
+ * @param {(newMode: number, oldMode: number) => void} onModeChange - Called when the mode actually changes
+ */
+export function interceptModeChange(node, onModeChange) {
+  if (!node || typeof onModeChange !== "function") {
+    return;
+  }
+
+  if (!Array.isArray(node._lmModeChangeListeners)) {
+    Object.defineProperty(node, "_lmModeChangeListeners", {
+      configurable: true,
+      writable: true,
+      value: [],
+    });
+  }
+  node._lmModeChangeListeners.push(onModeChange);
+
+  if (node._lmModeChangeIntercepted) {
+    return;
+  }
+  Object.defineProperty(node, "_lmModeChangeIntercepted", {
+    configurable: true,
+    writable: true,
+    value: true,
+  });
+
+  const notify = (newMode, oldMode) => {
+    for (const listener of node._lmModeChangeListeners ?? []) {
+      try {
+        listener(newMode, oldMode);
+      } catch (listenerError) {
+        console.error("LoRA Manager: mode change listener failed", listenerError);
+      }
+    }
+  };
+
+  const delegate = findModeAccessor(node);
+  const own = Object.getOwnPropertyDescriptor(node, "mode");
+  const hasOwnAccessor = Boolean(
+    own && (typeof own.get === "function" || typeof own.set === "function")
+  );
+
+  const readMode =
+    hasOwnAccessor && typeof own.get === "function"
+      ? function () {
+          return own.get.call(this);
+        }
+      : delegate && typeof delegate.get === "function"
+        ? function () {
+            return delegate.get.call(this);
+          }
+        : null;
+
+  const writeMode =
+    hasOwnAccessor && typeof own.set === "function"
+      ? function (value) {
+          own.set.call(this, value);
+        }
+      : delegate && typeof delegate.set === "function"
+        ? function (value) {
+            delegate.set.call(this, value);
+          }
+        : null;
+
+  if (readMode && writeMode) {
+    Object.defineProperty(node, "mode", {
+      configurable: true,
+      get() {
+        return readMode.call(this);
+      },
+      set(value) {
+        const oldValue = readMode.call(this);
+        writeMode.call(this, value);
+        if (oldValue !== value) {
+          notify(value, oldValue);
+        }
+      },
+    });
+    return;
+  }
+
+  if (hasOwnAccessor) {
+    // Another extension owns an accessor we cannot chain through (missing
+    // getter or setter). Leave it intact instead of clobbering it.
+    console.warn(
+      "LoRA Manager: node already defines an incomplete 'mode' accessor, skipping mode observation"
+    );
+    return;
+  }
+
+  let currentMode = node.mode;
+  Object.defineProperty(node, "mode", {
+    configurable: true,
+    get() {
+      return currentMode;
+    },
+    set(value) {
+      const oldValue = currentMode;
+      currentMode = value;
+      if (oldValue !== value) {
+        notify(value, oldValue);
+      }
+    },
+  });
+}
+
+/**
  * Show a toast notification
  * @param {Object|string} options - Toast options object or message string for backward compatibility
  * @param {string} [options.severity] - Message severity level (success, info, warn, error, secondary, contrast)
@@ -264,8 +426,8 @@ export function hideWidgetForGood(node, widget, suffix = "") {
   }
 }
 
-// Update pattern to match both formats: <lora:name:model_strength> or <lora:name:model_strength:clip_strength>
-export const LORA_PATTERN = /<lora:([^:]+):([-\d\.]+)(?::([-\d\.]+))?>/g;
+// Match model/CLIP strengths with an optional Lora Manager block-weight field.
+export const LORA_PATTERN = /<lora:([^:]+):([-\d\.]+)(?::([-\d\.]+))?(?::(LBW=[^>]+))?>/g;
 
 function isLoraStackInput(input) {
     return input?.type === "LORA_STACK";
@@ -290,7 +452,10 @@ export function getConnectedInputLoraChainNodes(node) {
         }
 
         const sourceNode = node.graph?.getNodeById?.(link.origin_id);
-        if (sourceNode && isLoraChainNode(sourceNode.comfyClass)) {
+        if (
+            sourceNode &&
+            (isLoraChainNode(sourceNode.comfyClass) || getLoraNodeAdapter(sourceNode))
+        ) {
             connectedNodes.push(sourceNode);
         }
     }
@@ -300,36 +465,66 @@ export function getConnectedInputLoraChainNodes(node) {
 
 // Get connected TriggerWord Toggle nodes that receive output from the current node
 export function getConnectedTriggerToggleNodes(node) {
-    const connectedNodes = [];
+    const connectedNodes = new Set();
+    const visited = new Set();
 
-    if (!node?.outputs) {
-        return connectedNodes;
+    function visit(currentNode) {
+        if (!currentNode || visited.has(currentNode)) {
+            return;
+        }
+        visited.add(currentNode);
+
+        for (const output of currentNode.outputs ?? []) {
+            for (const linkId of output?.links ?? []) {
+                const link = getLinkFromGraph(currentNode.graph, linkId);
+                if (!link) {
+                    continue;
+                }
+
+                const targetNode = currentNode.graph?.getNodeById?.(link.target_id);
+                if (targetNode?.comfyClass === "TriggerWord Toggle (LoraManager)") {
+                    connectedNodes.add(targetNode);
+                } else if (targetNode?.comfyClass === "LoRA Trigger Words (LoraManager)") {
+                    visit(targetNode);
+                }
+            }
+        }
     }
 
-    for (const output of node.outputs) {
-        if (!output?.links?.length) {
-            continue;
-        }
-
-        for (const linkId of output.links) {
-            const link = getLinkFromGraph(node.graph, linkId);
-            if (!link) {
-                continue;
-            }
-
-            const targetNode = node.graph?.getNodeById?.(link.target_id);
-            if (targetNode && targetNode.comfyClass === "TriggerWord Toggle (LoraManager)") {
-                connectedNodes.push(targetNode);
-            }
-        }
-    }
-
-    return connectedNodes;
+    visit(node);
+    return Array.from(connectedNodes);
 }
 
 // Extract active lora names from a node's widgets
 export function getActiveLorasFromNode(node) {
     const activeLoraNames = new Set();
+    const adapter = getLoraNodeAdapter(node);
+
+    if (adapter?.getActiveLoraNames) {
+        try {
+            const names = adapter.getActiveLoraNames(node);
+            if (names == null) {
+                return activeLoraNames;
+            }
+            if (
+                typeof names === "string" ||
+                typeof names?.[Symbol.iterator] !== "function"
+            ) {
+                throw new TypeError("getActiveLoraNames must return an iterable of names");
+            }
+            for (const name of names) {
+                if (typeof name === "string" && name) {
+                    activeLoraNames.add(name);
+                }
+            }
+        } catch (error) {
+            console.error(
+                `LoRA Manager: adapter ${adapter.id} failed to read active LoRAs`,
+                error
+            );
+        }
+        return activeLoraNames;
+    }
 
     // Handle Lora Cycler (single LoRA from cycler_config widget)
     if (node.comfyClass === "Lora Cycler (LoraManager)") {
@@ -396,27 +591,59 @@ export function collectActiveLorasFromChain(node, visited = new Set()) {
     return allActiveLoraNames;
 }
 
-// Update trigger words for connected toggle nodes
+// Pending trigger-word sync per source node (node key -> timeout id). Stored
+// on the node itself instead of module scope because this module is loaded
+// twice: once directly (lora_loader.js) and once inlined into the Vue widget
+// bundle (main.ts). Callers from both copies must coalesce together.
+const TRIGGER_WORD_SYNC_TIMER = "__lmTriggerWordSyncTimer";
+const TRIGGER_WORD_SYNC_DELAY_MS = 50;
+
+/**
+ * Update trigger words for connected toggle nodes.
+ *
+ * Calls are coalesced per source node: while a workflow configures, the same
+ * loader is asked to sync several times within one task - first when its own
+ * restored `loras` widget fires (the upstream cycler/randomizer has not
+ * configured its widget yet, so the resolved LoRA set is empty), then again
+ * once that upstream node reflects the saved selection (the real set). Sending
+ * the intermediate empty set clears the connected toggle nodes right before
+ * they are repopulated; a draft or change-tracker snapshot taken in that
+ * window then makes an untouched workflow compare dirty. Only the last
+ * computed set is sent.
+ */
 export function updateConnectedTriggerWords(node, loraNames) {
     const connectedNodes = getConnectedTriggerToggleNodes(node);
-    if (connectedNodes.length > 0) {
-        const nodeIds = connectedNodes
-            .map((connectedNode) => getNodeReference(connectedNode))
-            .filter((reference) => reference !== null);
+    if (connectedNodes.length === 0) {
+        return;
+    }
 
-        if (nodeIds.length === 0) {
-            return;
-        }
+    const nodeIds = connectedNodes
+        .map((connectedNode) => getNodeReference(connectedNode))
+        .filter((reference) => reference !== null);
 
-        fetch("/api/lm/loras/get_trigger_words", {
+    if (nodeIds.length === 0) {
+        return;
+    }
+
+    const pendingTimer = node[TRIGGER_WORD_SYNC_TIMER];
+    if (pendingTimer) {
+        clearTimeout(pendingTimer);
+    }
+
+    const loraNamesSnapshot = Array.from(loraNames);
+
+    node[TRIGGER_WORD_SYNC_TIMER] = setTimeout(() => {
+        delete node[TRIGGER_WORD_SYNC_TIMER];
+
+        fetch(lmUrl("/api/lm/loras/get_trigger_words"), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                lora_names: Array.from(loraNames),
+                lora_names: loraNamesSnapshot,
                 node_ids: nodeIds
             })
         }).catch(err => console.error("Error fetching trigger words:", err));
-    }
+    }, TRIGGER_WORD_SYNC_DELAY_MS);
 }
 
 export function mergeLoras(lorasText, lorasArr) {
@@ -428,7 +655,7 @@ export function mergeLoras(lorasText, lorasArr) {
     const name = match[1];
     const modelStrength = Number(match[2]);
     const clipStrength = match[3] ? Number(match[3]) : modelStrength;
-    parsedLoras[name] = { strength: modelStrength, clipStrength };
+    parsedLoras[name] = { strength: modelStrength, clipStrength, lbw: parseLbwSyntax(match[4]) };
   }
 
   // Build result array in the order of lorasArr
@@ -444,6 +671,9 @@ export function mergeLoras(lorasText, lorasArr) {
         expanded: lora.expanded !== undefined ? lora.expanded : false,
         clipStrength: lora.clipStrength !== undefined ? lora.clipStrength : parsedLoras[lora.name].clipStrength,
         selected: !!lora.selected,
+        locked: lora.locked !== undefined ? lora.locked : false,
+        ...(lora.lbw !== undefined ? { lbw: lora.lbw } : {}),
+        ...(lora.curve !== undefined ? { curve: lora.curve } : {}),
       });
       usedNames.add(lora.name);
     }
@@ -458,6 +688,7 @@ export function mergeLoras(lorasText, lorasArr) {
         active: true,
         clipStrength: parsedLoras[name].clipStrength,
         selected: false,
+        ...(parsedLoras[name].lbw ? { lbw: parsedLoras[name].lbw } : {}),
       });
     }
   }
@@ -877,7 +1108,15 @@ export function getPoolConfigFromConnectedNode(node) {
     return poolWidget?.value || null;
 }
 
-// Helper function to find and update downstream Lora Loader nodes
+/**
+ * Refresh every downstream node whose trigger words depend on `startNode`:
+ * Lora Loaders and intermediate chain nodes (a Lora Stacker between the Cycler
+ * and the Loader). Both emit trigger words for their whole upstream stack, so
+ * a change upstream changes the words a toggle receives at execution time.
+ *
+ * Chain nodes are traversed recursively; the fetch is coalesced per target
+ * node, so walking a chain that ends without any toggle is cheap.
+ */
 export function updateDownstreamLoaders(startNode, visited = new Set()) {
   const nodeKey = getNodeKey(startNode);
   if (!nodeKey || visited.has(nodeKey)) return;
@@ -891,18 +1130,28 @@ export function updateDownstreamLoaders(startNode, visited = new Set()) {
           const link = getLinkFromGraph(startNode.graph, linkId);
           if (link) {
             const targetNode = startNode.graph?.getNodeById?.(link.target_id);
-
-            // If target is a Lora Loader, collect all active loras in the chain and update
-            if (
-              targetNode &&
-              targetNode.comfyClass === "Lora Loader (LoraManager)"
-            ) {
-              const allActiveLoraNames =
-                collectActiveLorasFromChain(targetNode);
-              updateConnectedTriggerWords(targetNode, allActiveLoraNames);
+            if (!targetNode) {
+              continue;
             }
-            // If target is another LORA_STACK chain node, recursively check its outputs
-            else if (targetNode && isLoraChainNode(targetNode.comfyClass)) {
+
+            const isLoraLoader =
+              targetNode.comfyClass === "Lora Loader (LoraManager)";
+            const isChainNode = isLoraChainNode(targetNode.comfyClass);
+            if (!isLoraLoader && !isChainNode) {
+              continue;
+            }
+
+            // Toggles wired straight to this node (directly, or through a
+            // LoRA Trigger Words node) see the chain-wide set: a Lora Loader
+            // applies the LORA_STACK it receives, and a Lora Stacker forwards
+            // its own entries *plus* the upstream stack. Using only the
+            // node's own LoRAs would drop the upstream pick from the toggle.
+            updateConnectedTriggerWords(
+              targetNode,
+              collectActiveLorasFromChain(targetNode)
+            );
+
+            if (isChainNode) {
               updateDownstreamLoaders(targetNode, visited);
             }
           }
@@ -910,4 +1159,49 @@ export function updateDownstreamLoaders(startNode, visited = new Set()) {
       }
     }
   }
+}
+
+/**
+ * Push a chain node's current trigger words to the TriggerWord Toggle nodes
+ * that depend on it: toggles wired straight to the node, and toggles behind the
+ * Lora Loaders and intermediate chain nodes it feeds.
+ *
+ * Call this whenever the chain can have changed at execution time: link edits,
+ * a cycler/randomizer picking its next LoRA, or a restored widget value. The
+ * fetch is coalesced per target node, so repeated calls are cheap.
+ */
+export function syncTriggerWordsForChain(node) {
+  if (!node?.graph) {
+    return;
+  }
+
+  updateConnectedTriggerWords(node, collectActiveLorasFromChain(node));
+  updateDownstreamLoaders(node);
+}
+
+/**
+ * Install a connection-change hook that refreshes downstream TriggerWord Toggle
+ * nodes.
+ *
+ * Connecting an upstream stack changes the trigger words a Lora Loader emits at
+ * execution time, but nothing else tells the toggle, so its list would keep
+ * showing the previous set until some widget changes. The hook covers both the
+ * link made into a chain node and the link made out of it to a toggle.
+ *
+ * Idempotent: several extensions target the same node class, and the first
+ * install wins.
+ */
+export function installTriggerWordConnectionSync(nodeType) {
+  const prototype = nodeType?.prototype;
+  if (!prototype || prototype.__lmTriggerWordConnectionSync) {
+    return;
+  }
+  prototype.__lmTriggerWordConnectionSync = true;
+
+  const original = prototype.onConnectionsChange;
+  prototype.onConnectionsChange = function (...args) {
+    const result = original?.apply(this, args);
+    syncTriggerWordsForChain(this);
+    return result;
+  };
 }

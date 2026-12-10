@@ -260,6 +260,19 @@ describe('RecipeManager', () => {
     expect(saveRecipesLayoutMock).toHaveBeenCalledTimes(1);
   });
 
+  it('uses the duplicates toolbar action as an enter and exit toggle', async () => {
+    const manager = new RecipeManager();
+    duplicatesManagerInstance.inDuplicateMode = true;
+
+    await manager.findDuplicateRecipes();
+    expect(duplicatesManagerInstance.exitDuplicateMode).toHaveBeenCalledTimes(1);
+    expect(duplicatesManagerInstance.findDuplicates).not.toHaveBeenCalled();
+
+    duplicatesManagerInstance.inDuplicateMode = false;
+    await manager.findDuplicateRecipes();
+    expect(duplicatesManagerInstance.findDuplicates).toHaveBeenCalledTimes(1);
+  });
+
   it('skips loading when duplicates mode is active and refreshes otherwise', async () => {
     const manager = new RecipeManager();
 
@@ -340,5 +353,65 @@ describe('RecipeManager', () => {
     expect(filterText.innerHTML).toContain('Recipes using checkpoint:');
     expect(filterText.innerHTML).toContain('Flux Base');
     expect(filterText.getAttribute('title')).toBe('Flux Base');
+  });
+
+  it('registers the R toolbar shortcut so the recipes page can refresh', async () => {
+    const refreshBtn = document.createElement('button');
+    refreshBtn.dataset.action = 'refresh';
+    document.body.appendChild(refreshBtn);
+
+    const manager = new RecipeManager();
+    await manager.initialize();
+
+    const { eventManager } = await import('../../../static/js/utils/EventManager.js');
+    const entry = (eventManager.handlers.get('keydown') || [])
+      .find((handler) => handler.source === 'pageControls-actions');
+    expect(entry).toBeDefined();
+
+    const keydownEvent = (key, target) => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'target', { value: target });
+      return event;
+    };
+
+    // R clicks the refresh button, reusing its click handler
+    const refreshEvent = keydownEvent('r', document.body);
+    expect(entry.handler(refreshEvent)).toBe(true);
+    expect(refreshEvent.defaultPrevented).toBe(true);
+    expect(refreshRecipesMock).toHaveBeenCalledWith(false);
+
+    // Not while typing
+    refreshRecipesMock.mockClear();
+    expect(entry.handler(keydownEvent('r', document.createElement('input')))).toBe(false);
+    expect(refreshRecipesMock).not.toHaveBeenCalled();
+
+    // F is never a shortcut (left to the browser's find bar), and recipes has
+    // no download button, so D passes through too
+    expect(entry.handler(keydownEvent('f', document.body))).toBe(false);
+    expect(entry.handler(keydownEvent('d', document.body))).toBe(false);
+  });
+
+  it('opens a recipe from the #recipe=<id> deep link', async () => {
+    window.location.hash = '#recipe=abc%2Fdef';
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: 'abc/def', title: 'Linked recipe' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const manager = new RecipeManager();
+      await manager.initialize();
+
+      await vi.waitFor(() => {
+        expect(recipeModalInstance.showRecipeDetails).toHaveBeenCalledWith({
+          id: 'abc/def',
+          title: 'Linked recipe',
+        });
+      });
+      expect(fetchMock).toHaveBeenCalledWith('/api/lm/recipe/abc%2Fdef');
+    } finally {
+      vi.unstubAllGlobals();
+      window.location.hash = '';
+    }
   });
 });

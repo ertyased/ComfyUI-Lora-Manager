@@ -7,9 +7,19 @@ import os
 from typing import Awaitable, Callable, Dict, Optional, Sequence
 from urllib.parse import urlparse
 
-from ..utils.constants import CARD_PREVIEW_WIDTH, PREVIEW_EXTENSIONS
+from ..utils.constants import (
+    CARD_PREVIEW_WIDTH,
+    PREVIEW_EXTENSIONS,
+    SUPPORTED_MEDIA_EXTENSIONS,
+)
 from ..utils.civitai_utils import rewrite_preview_url
+from ..utils.file_utils import detect_media_extension, reconcile_media_extension
 from ..utils.preview_selection import resolve_mature_threshold, select_preview_media
+from ..utils.sidecar_paths import (
+    get_metadata_path,
+    get_preview_dir,
+    get_preview_path,
+)
 from .settings_manager import get_settings_manager
 
 logger = logging.getLogger(__name__)
@@ -61,8 +71,19 @@ class PreviewAssetService:
         if not first_preview:
             return
 
+        model_path_value = local_metadata.get("file_path")
+        model_path = str(model_path_value) if model_path_value else ""
         base_name = os.path.splitext(os.path.splitext(os.path.basename(metadata_path))[0])[0]
-        preview_dir = os.path.dirname(metadata_path)
+        preview_dir = get_preview_dir(model_path) if model_path else os.path.dirname(metadata_path)
+
+        def build_preview_path(extension: str) -> str:
+            if model_path:
+                return get_preview_path(model_path, extension)
+            return os.path.join(preview_dir, base_name + extension)
+
+        # Centralized mirrors may not exist yet (unlike the model's own
+        # directory in alongside mode).
+        os.makedirs(preview_dir, exist_ok=True)
         is_video = first_preview.get("type") == "video"
         preview_url = first_preview.get("url")
 
@@ -83,7 +104,7 @@ class PreviewAssetService:
 
         if is_video:
             extension = extension_from_url(preview_url, ".mp4")
-            preview_path = os.path.join(preview_dir, base_name + extension)
+            preview_path = build_preview_path(extension)
             rewritten_url, rewritten = rewrite_preview_url(preview_url, media_type="video")
 
             attempt_urls = []
@@ -99,24 +120,37 @@ class PreviewAssetService:
 
                 success, _ = await downloader.download_file(candidate, preview_path, use_auth=False)
                 if success:
+                    preview_path = reconcile_media_extension(preview_path)
                     local_metadata["preview_url"] = preview_path.replace(os.sep, "/")
                     local_metadata["preview_nsfw_level"] = nsfw_level
                     return
         else:
             rewritten_url, rewritten = rewrite_preview_url(preview_url, media_type="image")
             if rewritten:
-                extension = extension_from_url(preview_url, ".png")
-                preview_path = os.path.join(preview_dir, base_name + extension)
-                success, _ = await downloader.download_file(
-                    rewritten_url, preview_path, use_auth=False
+                # Civitai's optimized renditions are re-encoded (typically
+                # WebP) regardless of the URL's extension, so the saved
+                # extension must come from the actual bytes/headers.
+                success, content, headers = await downloader.download_to_memory(
+                    rewritten_url, use_auth=False, return_headers=True
                 )
-                if success:
-                    local_metadata["preview_url"] = preview_path.replace(os.sep, "/")
-                    local_metadata["preview_nsfw_level"] = nsfw_level
-                    return
+                if success and isinstance(content, bytes):
+                    extension = detect_media_extension(
+                        content, headers, fallback_url=preview_url
+                    )
+                    if extension in SUPPORTED_MEDIA_EXTENSIONS["images"]:
+                        preview_path = build_preview_path(extension)
+                        try:
+                            with open(preview_path, "wb") as handle:
+                                handle.write(content)
+                        except OSError as exc:
+                            logger.error("Error saving preview image: %s", exc)
+                            return
+                        local_metadata["preview_url"] = preview_path.replace(os.sep, "/")
+                        local_metadata["preview_nsfw_level"] = nsfw_level
+                        return
 
             extension = ".webp"
-            preview_path = os.path.join(preview_dir, base_name + extension)
+            preview_path = build_preview_path(extension)
             success, content, _headers = await downloader.download_to_memory(
                 preview_url, use_auth=False
             )
@@ -158,15 +192,17 @@ class PreviewAssetService:
     ) -> Dict[str, object]:
         """Replace an existing preview asset for a model."""
 
-        base_name = os.path.splitext(os.path.basename(model_path))[0]
-        folder = os.path.dirname(model_path)
+        folder = get_preview_dir(model_path)
+        # Centralized mirrors may not exist yet (unlike the model's own
+        # directory in alongside mode).
+        os.makedirs(folder, exist_ok=True)
 
         extension, optimized_data = await self._convert_preview(
             preview_data, content_type, original_filename
         )
 
         for ext in PREVIEW_EXTENSIONS:
-            existing_preview = os.path.join(folder, base_name + ext)
+            existing_preview = get_preview_path(model_path, ext)
             if os.path.exists(existing_preview):
                 try:
                     os.remove(existing_preview)
@@ -175,11 +211,11 @@ class PreviewAssetService:
                         "Failed to delete existing preview %s: %s", existing_preview, exc
                     )
 
-        preview_path = os.path.join(folder, base_name + extension).replace(os.sep, "/")
+        preview_path = get_preview_path(model_path, extension).replace(os.sep, "/")
         with open(preview_path, "wb") as handle:
             handle.write(optimized_data)
 
-        metadata_path = os.path.splitext(model_path)[0] + ".metadata.json"
+        metadata_path = get_metadata_path(model_path)
         metadata = await metadata_loader(metadata_path)
         metadata["preview_url"] = preview_path
         metadata["preview_nsfw_level"] = nsfw_level

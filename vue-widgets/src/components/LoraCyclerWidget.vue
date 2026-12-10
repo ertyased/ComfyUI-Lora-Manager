@@ -45,7 +45,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref, computed } from 'vue'
+import { onMounted, ref, computed, nextTick } from 'vue'
 import LoraCyclerSettingsView from './lora-cycler/LoraCyclerSettingsView.vue'
 import LoraListModal from './lora-cycler/LoraListModal.vue'
 import { useLoraCyclerState } from '../composables/useLoraCyclerState'
@@ -58,6 +58,8 @@ const props = defineProps<{
   widget: CyclerWidget
   node: { id: number; inputs?: any[]; widgets?: any[]; graph?: any }
   api?: any  // ComfyUI API for execution events
+  /** Push the refreshed LoRA set to downstream TriggerWord Toggle nodes. */
+  syncTriggerWords?: (node: any) => void
 }>()
 
 // State management
@@ -193,6 +195,10 @@ const handleIndexUpdate = async (newIndex: number) => {
     const loraList = await state.fetchCyclerList(poolConfig)
     cachedLoraList.value = loraList
     updateDisplayFromLoraList(loraList, clampedIndex)
+    // The display now holds the LoRA the next run will use. Wait for the Vue
+    // flush that writes it back to the widget value, then refresh the
+    // downstream toggles so their word list matches that run.
+    nextTick(() => props.syncTriggerWords?.(props.node))
   } catch (error) {
     console.error('[LoraCyclerWidget] Error updating index:', error)
   }
@@ -256,6 +262,9 @@ const handleResetIndex = async () => {
     const loraList = await state.fetchCyclerList(poolConfig)
     cachedLoraList.value = loraList
     updateDisplayFromLoraList(loraList, 1)
+    // Same as a manual pick: the reset LoRA is what the next run will load,
+    // so the downstream toggles must describe it.
+    nextTick(() => props.syncTriggerWords?.(props.node))
   } catch (error) {
     console.error('[LoraCyclerWidget] Error resetting index:', error)
   }
@@ -316,10 +325,16 @@ const checkPoolConfigChanges = async () => {
   const newHash = state.hashPoolConfig(poolConfig)
 
   if (newHash !== lastPoolConfigHash.value) {
+    // The widget mounts while the graph is still being configured, so the
+    // connected pool may only become resolvable a moment after the mount
+    // refresh. The first non-empty hash is therefore part of loading the
+    // workflow: refresh the display but keep the saved value untouched, or
+    // merely opening the workflow would mark it modified.
+    const isInitialResolution = lastPoolConfigHash.value === ''
     console.log('[LoraCyclerWidget] Pool config changed, refreshing list')
     lastPoolConfigHash.value = newHash
     try {
-      await state.refreshList(poolConfig)
+      await state.refreshList(poolConfig, { write: !isInitialResolution })
       // Update cached list when pool config changes
       const loraList = await state.fetchCyclerList(poolConfig)
       cachedLoraList.value = loraList
@@ -415,11 +430,14 @@ onMounted(async () => {
   // Mark component as mounted
   isMounted.value = true
 
-  // Initial load
+  // Initial load.
+  // `write: false`: refresh the displayed count / current LoRA from the live
+  // library without rewriting the saved widget value, otherwise merely opening
+  // the workflow would mark it modified.
   try {
     const poolConfig = getPoolConfig()
     lastPoolConfigHash.value = state.hashPoolConfig(poolConfig)
-    await state.refreshList(poolConfig)
+    await state.refreshList(poolConfig, { write: false })
     // Cache the initial LoRA list for modal
     const loraList = await state.fetchCyclerList(poolConfig)
     cachedLoraList.value = loraList
@@ -528,6 +546,13 @@ onMounted(async () => {
         state.isWorkflowExecuting.value = false
         state.executingRepeatStep.value = 0
       }
+
+      // The display now holds the LoRA the next run will use. Wait for the Vue
+      // flush that writes it back to the widget value, then refresh the
+      // downstream toggles so their word list matches that run.
+      if (pending.output) {
+        nextTick(() => props.syncTriggerWords?.(props.node))
+      }
     }
 
     props.api.addEventListener('execution_success', handleExecutionComplete)
@@ -564,7 +589,8 @@ onMounted(async () => {
 <style scoped>
 .lora-cycler-widget {
   padding: 6px;
-  background: rgba(40, 44, 52, 0.6);
+  /* Let the node surface show through; only inner controls are painted. */
+  background: transparent;
   border-radius: 6px;
   height: 100%;
   display: flex;

@@ -1,13 +1,13 @@
-import { showToast, openCivitai, sendLoraToWorkflow, sendEmbeddingToWorkflow, sendModelPathToWorkflow, buildLoraSyntax } from '../../utils/uiHelpers.js';
+import { showToast, openCivitai, sendLoraToWorkflow, sendEmbeddingToWorkflow, sendModelPathToWorkflow, buildLoraSyntax, copyToClipboard } from '../../utils/uiHelpers.js';
+import { getModelSource, getModelSourceInfo, getModelSourceGroupKey, getModelSourceViewTitle, openModelSource } from '../../utils/modelSourceHelpers.js';
 import { modalManager } from '../../managers/ModalManager.js';
 import { MODEL_TYPES } from '../../api/apiConfig.js';
 import {
-    toggleShowcase,
-    setupShowcaseScroll,
     scrollToTop,
     loadExampleImages
 } from './showcase/ShowcaseView.js';
 import { setupTabSwitching } from './ModelDescription.js';
+import { openWildcardActivationSettings, renderWildcardSection, setupWildcardSection } from './WildcardSection.js';
 import {
     setupModelNameEditing,
     setupBaseModelEditing,
@@ -15,13 +15,17 @@ import {
     setupVersionNameEditing
 } from './ModelMetadata.js';
 import { setupTagEditMode } from './ModelTags.js';
+import { renderCreatorChip, setupCreatorEditing } from './CreatorPicker.js';
 import { getModelApiClient } from '../../api/modelApiFactory.js';
-import { renderCompactTags, setupTagTooltip, formatFileSize, escapeAttribute, escapeHtml } from './utils.js';
+import { renderCompactTags, setupTagTooltip, formatFileSize, escapeAttribute, escapeHtml, hasCivitaiSource } from './utils.js';
 import { renderTriggerWords, setupTriggerWordsEditMode } from './TriggerWords.js';
 import { parsePresets, renderPresetTags } from './PresetTags.js';
 import { initVersionsTab } from './ModelVersionsTab.js';
 import { loadRecipesForModel } from './RecipeTab.js';
 import { translate } from '../../utils/i18nHelpers.js';
+import { syncWildcardCardState } from '../../utils/wildcardCardState.js';
+import { showDeleteModal } from '../../utils/modalUtils.js';
+import { sendWorkflowToComfy } from '../../utils/workflowActions.js';
 import { state } from '../../state/index.js';
 
 function getModalFilePath(fallback = '') {
@@ -30,6 +34,18 @@ function getModalFilePath(fallback = '') {
         return modalElement.dataset.filePath;
     }
     return fallback;
+}
+
+/**
+ * Source descriptor for a model that was hash-enriched from the OpenModelDB
+ * catalogue: it carries no `source_url`, so `getModelSourceInfo` finds
+ * nothing and the page link lives in the civitai payload instead.
+ */
+function getOpenModelDBSourceInfo(model) {
+    const url = model?.civitai?.openmodeldb?.url;
+    if (typeof url !== 'string' || !url) return null;
+    const descriptor = getModelSource('openmodeldb');
+    return descriptor ? { ...descriptor, sourceId: '', url } : null;
 }
 
 const COMMERCIAL_ICON_CONFIG = [
@@ -324,60 +340,351 @@ function renderNewLicenseIcons(modelData) {
 }
 
 /**
+ * Hash statuses that mean "there is no sha256 yet, but one can be computed".
+ * Checkpoints and other large models are hashed lazily on demand, so the modal
+ * must offer a manual trigger instead of rendering an empty hash field.
+ */
+const SHA256_ACTION_STATUSES = new Set(['pending', 'calculating', 'failed']);
+
+function truncateSha256(sha256) {
+    return sha256.length > 16
+        ? `${sha256.slice(0, 10)}\u2026${sha256.slice(-6)}`
+        : sha256;
+}
+
+function hashStatusLabel(status) {
+    switch (status) {
+        case 'calculating':
+            return translate('modals.model.metadata.hashCalculating', {}, 'Calculating...');
+        case 'failed':
+            return translate('modals.model.metadata.hashFailed', {}, 'Calculation failed');
+        default:
+            return translate('modals.model.metadata.hashPending', {}, 'Not calculated yet');
+    }
+}
+
+function hashPendingHint() {
+    return translate(
+        'modals.model.metadata.hashPendingHint',
+        {},
+        'This SHA256 hash has not been calculated yet. Large models are hashed on demand to keep scanning fast.'
+    );
+}
+
+function renderSha256Entry(sha256) {
+    const copyHashTitle = translate('modals.model.actions.copyHash', {}, 'Copy hash');
+    return `
+            <span class="hash-entry hash-entry--sha256">
+                <span class="hash-kind">SHA256</span>
+                <span class="model-hash-value" title="${escapeAttribute(sha256)}">${escapeHtml(truncateSha256(sha256))}</span>
+                <button class="hash-copy-btn" data-action="copy-hash" data-hash="${escapeAttribute(sha256)}" title="${copyHashTitle}">
+                    <i class="fas fa-copy"></i>
+                </button>
+            </span>`;
+}
+
+function renderPendingSha256Entry(hashStatus, filePath) {
+    const hint = hashPendingHint();
+    const actionLabel = hashStatus === 'failed'
+        ? translate('modals.model.actions.retryHash', {}, 'Retry')
+        : translate('modals.model.actions.calculateHash', {}, 'Calculate hash');
+    const escapedPath = escapeAttribute(filePath || '');
+    return `
+            <span class="hash-entry hash-entry--sha256 hash-entry--pending" data-hash-status="${escapeAttribute(hashStatus)}" data-filepath="${escapedPath}">
+                <span class="hash-kind">SHA256</span>
+                <span class="model-hash-value hash-status-text" title="${escapeAttribute(hint)}">${escapeHtml(hashStatusLabel(hashStatus))}</span>
+                <button class="hash-calc-btn" data-action="calculate-hash" data-filepath="${escapedPath}" title="${escapeAttribute(hint)}">
+                    <i class="fas fa-calculator"></i><span>${escapeHtml(actionLabel)}</span>
+                </button>
+            </span>`;
+}
+
+function setPendingHashState(entry, status) {
+    entry.dataset.hashStatus = status;
+    const statusText = entry.querySelector('.hash-status-text');
+    const button = entry.querySelector('[data-action="calculate-hash"]');
+    const label = button ? button.querySelector('span') : null;
+    const icon = button ? button.querySelector('i') : null;
+    if (statusText) {
+        statusText.textContent = hashStatusLabel(status);
+    }
+    if (!button) {
+        return;
+    }
+    button.disabled = status === 'calculating';
+    if (icon) {
+        icon.className = status === 'calculating' ? 'fas fa-spinner fa-spin' : 'fas fa-calculator';
+    }
+    if (label) {
+        label.textContent = status === 'failed'
+            ? translate('modals.model.actions.retryHash', {}, 'Retry')
+            : translate('modals.model.actions.calculateHash', {}, 'Calculate hash');
+    }
+}
+
+/**
+ * Keep the underlying card/list entry in sync once a hash is computed, so the
+ * next modal open (or a re-render) does not show the stale pending state.
+ */
+function updateCardHash(filePath, sha256) {
+    if (!filePath || !sha256) return;
+    const updatedViaScroller = state.virtualScroller?.updateSingleItem
+        ? state.virtualScroller.updateSingleItem(filePath, { sha256, hash_status: 'completed' })
+        : false;
+    if (updatedViaScroller) {
+        return;
+    }
+    const escapedPath = window.CSS && typeof window.CSS.escape === 'function'
+        ? window.CSS.escape(filePath)
+        : filePath.replace(/["\\]/g, '\\$&');
+    const card = document.querySelector(`.model-card[data-filepath="${escapedPath}"]`);
+    if (!card) {
+        return;
+    }
+    card.dataset.sha256 = sha256;
+    card.dataset.hash_status = 'completed';
+}
+
+async function handleCalculateHash(entry) {
+    const filePath = entry?.dataset.filepath || getModalFilePath();
+    if (!entry || !filePath || entry.dataset.busy === 'true') {
+        return;
+    }
+
+    entry.dataset.busy = 'true';
+    setPendingHashState(entry, 'calculating');
+
+    try {
+        const result = await getModelApiClient().calculateModelHash(filePath);
+        const sha256 = result?.sha256;
+        if (!sha256) {
+            throw new Error('No hash returned');
+        }
+        const replacement = document.createElement('template');
+        replacement.innerHTML = renderSha256Entry(sha256).trim();
+        entry.replaceWith(replacement.content.firstElementChild);
+        const showcase = document.getElementById('modelModal')?.querySelector('.showcase-section');
+        if (showcase) {
+            showcase.dataset.modelHash = sha256;
+        }
+        updateCardHash(filePath, sha256);
+        showToast('toast.api.hashCalculated', {}, 'success');
+    } catch (error) {
+        console.error('Error calculating model hash:', error);
+        setPendingHashState(entry, 'failed');
+        showToast(
+            'toast.api.hashCalculationFailed',
+            { message: error.message },
+            'error'
+        );
+    } finally {
+        entry.dataset.busy = 'false';
+    }
+}
+
+/**
  * Display the model modal with the given model data
  * @param {Object} model - Model data object
  * @param {string} modelType - Type of model ('lora' or 'checkpoint')
  */
-export async function showModelModal(model, modelType) {
+export async function showModelModal(model, modelType, options = {}) {
     const modalId = 'modelModal';
     const modalTitle = model.model_name;
     cleanupNavigationShortcuts();
     detachModalHandlers(modalId);
+    const priorModal = document.getElementById(modalId);
+    priorModal?._creatorPicker?.destroy?.();
+    if (priorModal) {
+        priorModal._creatorPicker = null;
+    }
 
-    // Fetch complete civitai metadata
+    // Fetch complete civitai metadata. The backend falls back to the cached
+    // payload when the sidecar is unreadable (offline drive, missing file), so
+    // merge instead of replacing: a partial payload must never drop fields the
+    // list response already carried (creator, ids, trigger words).
     let completeCivitaiData = model.civitai || {};
+    let fullMetadata = {};
+    let metadataPartial = false;
+    let metadataOffline = false;
     if (model.file_path) {
         try {
-            const fullMetadata = await getModelApiClient().fetchModelMetadata(model.file_path);
-            completeCivitaiData = fullMetadata || model.civitai || {};
+            const result = await getModelApiClient(modelType).fetchModelMetadataWithStatus(model.file_path);
+            metadataPartial = Boolean(result?.partial);
+            metadataOffline = Boolean(result?.offline);
+            fullMetadata = result?.metadata || {};
+            completeCivitaiData = { ...(model.civitai || {}), ...fullMetadata };
         } catch (error) {
             console.warn('Failed to fetch complete metadata, using existing data:', error);
             // Continue with existing data if fetch fails
         }
     }
 
+    // The wildcard page opens the same model modal as a card click. Hydrate the
+    // parsed key index and activation state so the wildcard section is complete
+    // even when the card only supplied list-level data.
+    let wildcardResource = null;
+    if (
+        modelType === 'wildcards' &&
+        model.file_path &&
+        (model.active === undefined || !Array.isArray(model.entries))
+    ) {
+        try {
+            const response = await fetch('/api/lm/wildcards/active');
+            const data = await response.json().catch(() => ({}));
+            wildcardResource = (data.resources || []).find(
+                (item) => item.file_path === model.file_path,
+            ) || null;
+        } catch (error) {
+            console.warn('Failed to fetch wildcard details:', error);
+        }
+    }
+    const wildcardData = modelType === 'wildcards'
+        ? {
+            active: wildcardResource?.active ?? model.active ?? false,
+            activation_namespace: wildcardResource?.activation_namespace ?? model.activation_namespace ?? '',
+            activation_aliases: wildcardResource?.activation_aliases ?? model.activation_aliases ?? {},
+            activated_at: wildcardResource?.activated_at ?? model.activated_at ?? fullMetadata.activated_at ?? null,
+            entries: wildcardResource?.entries ?? model.entries ?? fullMetadata.entries ?? [],
+            entry_count: wildcardResource?.entry_count ?? model.entry_count ?? fullMetadata.entry_count ?? 0,
+            value_count: wildcardResource?.value_count ?? model.value_count ?? fullMetadata.value_count ?? 0,
+            wildcard_format: wildcardResource?.wildcard_format ?? model.wildcard_format ?? fullMetadata.wildcard_format ?? '',
+            files: wildcardResource?.files ?? model.files ?? fullMetadata.files ?? [],
+            errors: wildcardResource?.errors ?? model.errors ?? fullMetadata.errors ?? [],
+        }
+        : {};
+
     // Update model with complete civitai data
     const modelWithFullData = {
         ...model,
+        ...wildcardData,
         civitai: completeCivitaiData
     };
+    // A model on a switched-off drive keeps its cached metadata, but nothing on
+    // disk can be read or written until it is reconnected. Say so instead of
+    // leaving the user wondering why the creator/description/examples are gone.
+    const offlineNotice = metadataOffline
+        ? `
+                <div class="modal-metadata-notice modal-metadata-notice--offline" role="status">
+                    <i class="fas fa-plug-circle-xmark" aria-hidden="true"></i>
+                    <span>${translate('modals.model.notices.offline', {}, 'The disk holding this model is offline. Showing cached information — file actions and edits stay unavailable until it is reconnected.')}</span>
+                </div>`
+        : (metadataPartial
+            ? `
+                <div class="modal-metadata-notice" role="status">
+                    <i class="fas fa-circle-info" aria-hidden="true"></i>
+                    <span>${translate('modals.model.notices.partial', {}, 'The model metadata file could not be read. Showing cached information — description, examples and creator avatar may be unavailable.')}</span>
+                </div>`
+            : '');
     const escapedFilePathAttr = escapeAttribute(modelWithFullData.file_path || '');
     const escapedFolderPath = escapeHtml((modelWithFullData.file_path || '').replace(/[^/]+$/, '') || 'N/A');
+    // Centralized sidecar storage moves .metadata.json into a mirror tree, so
+    // the model path link can no longer reveal it — offer a dedicated entry
+    // only in that mode (alongside mode keeps sidecars next to the model).
+    const sidecarLocationButton = state.global.settings.sidecar_storage_mode === 'centralized'
+        ? `<button class="location-action-btn" title="${translate('modals.model.actions.openSidecarLocation', {}, 'Open metadata location')}"
+                data-action="open-sidecar-location"
+                data-filepath="${escapedFilePathAttr}">
+                <i class="fas fa-file-alt"></i>
+            </button>`
+        : '';
+    // De-emphasized hash display: a borderless full-width footnote line below
+    // the info grid — sha256 middle-truncated (first 10 + last 6), autov3 in
+    // full (12 chars); the full value is copied via data-hash. Civitai model /
+    // version ids join the same line on the right when the model comes from
+    // the Civitai ecosystem (a model card corresponds to one Civitai version).
+    const modelSha256 = modelWithFullData.sha256 || '';
+    const modelAutov3 = modelWithFullData.autov3 || '';
+    const rawHashStatus = typeof modelWithFullData.hash_status === 'string'
+        ? modelWithFullData.hash_status.trim().toLowerCase()
+        : '';
+    const copyHashTitle = translate('modals.model.actions.copyHash', {}, 'Copy hash');
+    const hashEntries = [];
+    if (modelSha256) {
+        hashEntries.push(renderSha256Entry(modelSha256));
+    } else if (SHA256_ACTION_STATUSES.has(rawHashStatus)) {
+        // Lazy-hash models (checkpoints, VAEs, text encoders) have no hash
+        // until it is computed on demand — show the pending state and a
+        // trigger instead of leaving the field blank.
+        hashEntries.push(renderPendingSha256Entry(rawHashStatus, modelWithFullData.file_path));
+    }
+    if (modelAutov3) {
+        hashEntries.push(`
+            <span class="hash-entry">
+                <span class="hash-kind">AutoV3</span>
+                <span class="model-hash-value" title="${escapeAttribute(modelAutov3)}">${escapeHtml(modelAutov3)}</span>
+                <button class="hash-copy-btn" data-action="copy-hash" data-hash="${escapeAttribute(modelAutov3)}" title="${copyHashTitle}">
+                    <i class="fas fa-copy"></i>
+                </button>
+            </span>`);
+    }
+    const normalizeCivitaiId = (value) => {
+        if (value === undefined || value === null) return '';
+        const normalized = String(value).trim();
+        // "0" is used as a placeholder for unknown ids in some metadata sources
+        return normalized && normalized !== '0' ? normalized : '';
+    };
+    const civitaiInfo = modelWithFullData.civitai || {};
+    const footnoteModelId = normalizeCivitaiId(civitaiInfo.modelId ?? civitaiInfo.model_id);
+    const footnoteVersionId = normalizeCivitaiId(civitaiInfo.id);
+    const copyCivitaiIdTitle = translate('modals.model.actions.copyCivitaiId', {}, 'Copy Civitai ID');
+    const civitaiIdCopiedToast = escapeAttribute(translate('modals.model.actions.civitaiIdCopied', {}, 'Civitai ID copied to clipboard'));
+    const civitaiIdEntries = [];
+    if (footnoteModelId) {
+        civitaiIdEntries.push(`
+            <span class="hash-entry civitai-id-entry">
+                <span class="hash-kind">${translate('modals.model.metadata.civitaiModelId', {}, 'Model ID')}</span>
+                <span class="model-hash-value" title="${escapeAttribute(footnoteModelId)}">${escapeHtml(footnoteModelId)}</span>
+                <button class="hash-copy-btn" data-action="copy-hash" data-hash="${escapeAttribute(footnoteModelId)}" data-toast="${civitaiIdCopiedToast}" title="${copyCivitaiIdTitle}">
+                    <i class="fas fa-copy"></i>
+                </button>
+            </span>`);
+    }
+    if (footnoteVersionId) {
+        civitaiIdEntries.push(`
+            <span class="hash-entry civitai-id-entry">
+                <span class="hash-kind">${translate('modals.model.metadata.civitaiVersionId', {}, 'Version ID')}</span>
+                <span class="model-hash-value" title="${escapeAttribute(footnoteVersionId)}">${escapeHtml(footnoteVersionId)}</span>
+                <button class="hash-copy-btn" data-action="copy-hash" data-hash="${escapeAttribute(footnoteVersionId)}" data-toast="${civitaiIdCopiedToast}" title="${copyCivitaiIdTitle}">
+                    <i class="fas fa-copy"></i>
+                </button>
+            </span>`);
+    }
+    const footnoteParts = [];
+    if (hashEntries.length) {
+        footnoteParts.push(hashEntries.join('<span class="hash-sep">·</span>'));
+    }
+    if (civitaiIdEntries.length) {
+        footnoteParts.push(`<span class="civitai-id-group">${civitaiIdEntries.join('<span class="hash-sep">·</span>')}</span>`);
+    }
+    const hashesMarkup = footnoteParts.length ? `
+                        <div class="hash-footnote" aria-label="${translate('modals.model.metadata.hashes', {}, 'Hashes')}">${footnoteParts.join('')}
+                        </div>` : '';
     const useNewIcons = state.global.settings.use_new_license_icons !== false;
     const licenseIcons = useNewIcons
         ? renderNewLicenseIcons(modelWithFullData)
         : renderLicenseIcons(modelWithFullData);
-    const viewOnCivitaiAction = modelWithFullData.from_civitai ? `
+    // Gate the CivitAI link on actual CivitAI data, not the `from_civitai`
+    // provenance flag: a model can be linked to HuggingFace and to CivitAI at
+    // the same time, and both links must coexist (#1094).
+    const hasCivitai = hasCivitaiSource(modelWithFullData.civitai);
+    const viewOnCivitaiAction = hasCivitai ? `
 <div class="civitai-view" title="${translate('modals.model.actions.viewOnCivitai', {}, 'View on Civitai')}" data-action="view-civitai" data-filepath="${escapedFilePathAttr}">
     <i class="fas fa-globe"></i> ${translate('modals.model.actions.viewOnCivitaiText', {}, 'View on Civitai')}
 </div>`.trim() : '';
-    const escapedHfUrl = modelWithFullData.hf_url ? escapeAttribute(modelWithFullData.hf_url) : '';
-    const viewOnHuggingFaceAction = escapedHfUrl ? `
-<div class="civitai-view" title="${translate('modals.model.actions.viewOnHuggingFace', {}, 'View on Hugging Face')}" data-action="view-huggingface" data-hf-url="${escapedHfUrl}">
-    <i class="fas fa-globe"></i> ${translate('modals.model.actions.viewOnHuggingFaceText', {}, 'View on Hugging Face')}
+    const sourceInfo = getModelSourceInfo(modelWithFullData) || getOpenModelDBSourceInfo(modelWithFullData);
+    const escapedSourceUrl = sourceInfo?.url ? escapeAttribute(sourceInfo.url) : '';
+    const isHuggingFaceSource = sourceInfo?.platform === 'huggingface';
+    const sourceTitle = sourceInfo ? getModelSourceViewTitle(sourceInfo) : '';
+    const viewOnHuggingFaceAction = escapedSourceUrl ? `
+<div class="civitai-view" title="${escapeAttribute(sourceTitle)}" data-action="${isHuggingFaceSource ? 'view-huggingface' : 'view-model-source'}" ${isHuggingFaceSource ? 'data-hf-url' : 'data-source-url'}="${escapedSourceUrl}">
+    <i class="fas fa-globe"></i> ${escapeHtml(sourceTitle)}
 </div>`.trim() : '';
-    const creatorInfoAction = modelWithFullData.civitai?.creator ? `
-<div class="creator-info" data-username="${modelWithFullData.civitai.creator.username}" data-action="view-creator" title="${translate('modals.model.actions.viewCreatorProfile', {}, 'View Creator Profile')}">
-    ${modelWithFullData.civitai.creator.image ?
-            `<div class="creator-avatar">
-            <img src="${modelWithFullData.civitai.creator.image}" alt="${modelWithFullData.civitai.creator.username}" onerror="this.onerror=null; this.src='/loras_static/icons/user-placeholder.png';">
-        </div>` :
-            `<div class="creator-avatar creator-placeholder">
-            <i class="fas fa-user"></i>
-        </div>`
-        }
-    <span class="creator-username">${modelWithFullData.civitai.creator.username}</span>
-</div>`.trim() : '';
+    // Keep the creator where users already look for it: the header chip.
+    // Workflows do not carry creator metadata and do not get the add chip.
+    const supportsCreatorEditing = modelType !== MODEL_TYPES.WORKFLOW;
+    const creatorChipMarkup = supportsCreatorEditing
+        ? `<div class="creator-chip-wrap">${renderCreatorChip(modelWithFullData.civitai?.creator || null)}</div>`
+        : '';
     const creatorActionItems = [];
     if (viewOnCivitaiAction) {
         creatorActionItems.push(indentMarkup(viewOnCivitaiAction, 24));
@@ -385,8 +692,8 @@ export async function showModelModal(model, modelType) {
     if (viewOnHuggingFaceAction) {
         creatorActionItems.push(indentMarkup(viewOnHuggingFaceAction, 24));
     }
-    if (creatorInfoAction) {
-        creatorActionItems.push(indentMarkup(creatorInfoAction, 24));
+    if (creatorChipMarkup) {
+        creatorActionItems.push(indentMarkup(creatorChipMarkup, 24));
     }
     const creatorActionsMarkup = creatorActionItems.length
         ? [
@@ -396,16 +703,56 @@ export async function showModelModal(model, modelType) {
         ].join('\n')
         : '';
     const headerActionItems = [];
-    
-    // Add send to ComfyUI button for all model types
-    const sendToWorkflowTitle = translate('modals.model.actions.sendToWorkflow', {}, 'Send to ComfyUI');
-    const sendToWorkflowButton = `
-        <button class="modal-send-btn" data-action="send-to-workflow" data-model-type="${modelType}" title="${sendToWorkflowTitle}">
-            <i class="fas fa-paper-plane"></i>
-            <span>${translate('modals.model.actions.sendToWorkflowText', {}, 'Send to ComfyUI')}</span>
+
+    // Wildcard activation is the primary action for this resource type, so it
+    // leads the header row; the label doubles as the state indicator.
+    if (modelType === MODEL_TYPES.WILDCARD) {
+        const wildcardActive = modelWithFullData.active === true;
+        const activateLabel = translate('wildcards.actions.activate', {}, 'Activate');
+        const deactivateLabel = translate('wildcards.actions.deactivate', {}, 'Deactivate');
+        const wildcardActionLabel = wildcardActive ? deactivateLabel : activateLabel;
+        const settingsLabel = translate('wildcards.activation.settingsTitle', {}, 'Activation settings');
+        const wildcardToggleButton = `
+        <button class="modal-send-btn wildcard-toggle-btn${wildcardActive ? ' is-active' : ''}"
+                data-action="toggle-wildcard"
+                data-active="${wildcardActive ? 'true' : 'false'}"
+                title="${wildcardActionLabel}"
+                aria-label="${wildcardActionLabel}">
+            <i class="fas fa-bolt"></i>
+            <span class="wildcard-toggle-label">
+                <span>${activateLabel}</span>
+                <span>${deactivateLabel}</span>
+            </span>
+        </button>
+        <button class="modal-send-btn wildcard-settings-btn" data-action="wildcard-settings"
+                title="${settingsLabel}" aria-label="${settingsLabel}" aria-haspopup="dialog">
+            <i class="fas fa-sliders-h" aria-hidden="true"></i>
         </button>
     `.trim();
-    headerActionItems.push(indentMarkup(sendToWorkflowButton, 20));
+        headerActionItems.push(indentMarkup(wildcardToggleButton, 20));
+    }
+
+    // Add send to ComfyUI button for all model types. Workflows hide it in
+    // standalone mode: there is no running ComfyUI graph to push into.
+    const hideSendButton = (modelType === MODEL_TYPES.WORKFLOW && state.global.settings.standalone_mode) || modelType === MODEL_TYPES.WILDCARD;
+    if (!hideSendButton) {
+        // Workflows load a whole graph document, so the action reads "Open";
+        // model types that insert into the current graph keep "Send".
+        const isWorkflow = modelType === MODEL_TYPES.WORKFLOW;
+        const sendToWorkflowTitle = isWorkflow
+            ? translate('workflows.contextMenu.sendToComfy', {}, 'Open in ComfyUI')
+            : translate('modals.model.actions.sendToWorkflow', {}, 'Send to ComfyUI');
+        const sendToWorkflowText = isWorkflow
+            ? translate('workflows.contextMenu.sendToComfy', {}, 'Open in ComfyUI')
+            : translate('modals.model.actions.sendToWorkflowText', {}, 'Send to ComfyUI');
+        const sendToWorkflowButton = `
+        <button class="modal-send-btn" data-action="send-to-workflow" data-model-type="${modelType}" title="${sendToWorkflowTitle}">
+            <i class="fas fa-paper-plane"></i>
+            <span>${sendToWorkflowText}</span>
+        </button>
+    `.trim();
+        headerActionItems.push(indentMarkup(sendToWorkflowButton, 20));
+    }
     
     if (creatorActionsMarkup) {
         headerActionItems.push(creatorActionsMarkup);
@@ -413,6 +760,17 @@ export async function showModelModal(model, modelType) {
     if (licenseIcons) {
         headerActionItems.push(indentMarkup(licenseIcons.trim(), 20));
     }
+
+    // Destructive action stays last (rightmost). The license icons' auto
+    // margin right-anchors the [license][delete] cluster as one group.
+    const deleteModelTitle = translate('modals.model.actions.deleteModelWithShortcut', {}, 'Delete model (Del)');
+    const deleteModelButton = `
+        <button class="modal-delete-btn" data-action="delete-model" title="${deleteModelTitle}" aria-label="${deleteModelTitle}">
+            <i class="fas fa-trash" aria-hidden="true"></i>
+        </button>
+    `.trim();
+    headerActionItems.push(indentMarkup(deleteModelButton, 20));
+
     const headerActionsMarkup = headerActionItems.length
         ? [
             '                <div class="modal-header-actions">',
@@ -434,6 +792,10 @@ export async function showModelModal(model, modelType) {
         typeSpecificContent = renderLoraSpecificContent(modelWithFullData, escapedWords);
     } else if (modelType === 'embeddings') {
         typeSpecificContent = renderEmbeddingSpecificContent(modelWithFullData, escapedWords);
+    } else if (modelType === 'wildcards') {
+        typeSpecificContent = renderWildcardSection(modelWithFullData, {
+            expanded: options.openWildcardsSection === true,
+        });
     } else {
         typeSpecificContent = '';
     }
@@ -473,12 +835,12 @@ export async function showModelModal(model, modelType) {
     const loadingExamplesText = translate('modals.model.loading.examples', {}, 'Loading examples...');
 
     const loadingVersionsText = translate('modals.model.loading.versions', {}, 'Loading versions...');
-    // Use CivitAI modelId, or derive HF group key for HF-only models
+    // Use CivitAI modelId, or derive a source group key for externally-linked models
     let civitaiModelId = modelWithFullData.civitai?.modelId || '';
-    if (!civitaiModelId && modelWithFullData.hf_url) {
-        const match = modelWithFullData.hf_url.match(/https?:\/\/huggingface\.co\/([^/]+\/[^/]+)/);
-        if (match) {
-            civitaiModelId = 'hf:' + match[1];
+    if (!civitaiModelId) {
+        const sourceGroupKey = getModelSourceGroupKey(modelWithFullData);
+        if (sourceGroupKey) {
+            civitaiModelId = sourceGroupKey;
         }
     }
     const civitaiVersionId = modelWithFullData.civitai?.id || '';
@@ -570,6 +932,7 @@ export async function showModelModal(model, modelType) {
             </header>
 
             <div class="modal-body">
+                ${offlineNotice}
                 <div class="info-section">
                     <div class="info-grid">
                         <div class="info-item">
@@ -593,11 +956,14 @@ export async function showModelModal(model, modelType) {
                         <div class="info-item">
                             <div class="location-wrapper">
                                 <label>${translate('modals.model.metadata.location', {}, 'Location')}</label>
-                                <span class="file-path" title="${translate('modals.model.actions.openFileLocation', {}, 'Open file location')}"
-                                    data-action="open-file-location"
-                                    data-filepath="${escapedFilePathAttr}">
-                                    ${escapedFolderPath}
-                                </span>
+                                <div class="file-path-wrapper">
+                                    <span class="file-path" title="${translate('modals.model.actions.openFileLocation', {}, 'Open file location')}"
+                                        data-action="open-file-location"
+                                        data-filepath="${escapedFilePathAttr}">
+                                        ${escapedFolderPath}
+                                    </span>
+                                    ${sidecarLocationButton}
+                                </div>
                             </div>
                         </div>
                         <div class="info-item base-size">
@@ -615,6 +981,7 @@ export async function showModelModal(model, modelType) {
                                 <span>${formatFileSize(modelWithFullData.file_size)}</span>
                             </div>
                         </div>
+                        ${hashesMarkup}
                         ${typeSpecificContent}
                         <div class="info-item notes">
                             <div class="notes-header">
@@ -727,8 +1094,6 @@ export async function showModelModal(model, modelType) {
         updateCardUpdateAvailability(hasUpdate);
     }
 
-    let showcaseCleanup;
-
     const onCloseCallback = function () {
         // Clean up all handlers when modal closes for LoRA
         const modalElement = document.getElementById(modalId);
@@ -736,9 +1101,11 @@ export async function showModelModal(model, modelType) {
             modalElement.removeEventListener('click', modalElement._clickHandler);
             delete modalElement._clickHandler;
         }
-        if (showcaseCleanup) {
-            showcaseCleanup();
-            showcaseCleanup = null;
+        // The creator picker portals its panel to <body>; destroy it explicitly
+        // so closing the modal cannot leave the panel floating on the page.
+        modalElement?._creatorPicker?.destroy?.();
+        if (modalElement) {
+            modalElement._creatorPicker = null;
         }
         cleanupNavigationShortcuts();
     };
@@ -747,6 +1114,11 @@ export async function showModelModal(model, modelType) {
     const activeModalElement = document.getElementById(modalId);
     if (activeModalElement) {
         activeModalElement.dataset.filePath = modelWithFullData.file_path || '';
+        activeModalElement._modelData = modelWithFullData;
+        // Metadata provenance: the description tab reads this to explain why the
+        // text is unavailable instead of showing a generic "failed to load".
+        activeModalElement.dataset.metadataPartial = metadataPartial ? 'true' : 'false';
+        activeModalElement.dataset.metadataOffline = metadataOffline ? 'true' : 'false';
         // Store usage_tips for LoRA models
         if (modelType === 'loras' && modelWithFullData.usage_tips) {
             activeModalElement.dataset.usageTips = modelWithFullData.usage_tips;
@@ -758,6 +1130,14 @@ export async function showModelModal(model, modelType) {
         // Store folder for embedding models
         if (modelType === 'embeddings' && modelWithFullData.folder) {
             activeModalElement.dataset.folder = modelWithFullData.folder;
+        }
+        // Show the back-to-top button once the modal content is scrolled
+        const modalContent = activeModalElement.querySelector('.modal-content');
+        const backToTopBtn = activeModalElement.querySelector('.back-to-top');
+        if (modalContent && backToTopBtn) {
+            modalContent.addEventListener('scroll', () => {
+                backToTopBtn.classList.toggle('visible', modalContent.scrollTop > 300);
+            });
         }
     }
     updateVersionsTabBadge(updateAvailabilityState.hasUpdateAvailable);
@@ -771,7 +1151,6 @@ export async function showModelModal(model, modelType) {
         onUpdateStatusChange: handleUpdateStatusChange,
     });
     setupEditableFields(modelWithFullData.file_path, modelType);
-    showcaseCleanup = setupShowcaseScroll(modalId);
     setupTabSwitching({
         onTabChange: async (tab) => {
             if (tab === 'versions') {
@@ -779,6 +1158,17 @@ export async function showModelModal(model, modelType) {
             }
         },
     });
+    if (modelType === 'wildcards') {
+        setupWildcardSection({
+            model: modelWithFullData,
+            modalId,
+            onRefresh: applyWildcardModelUpdate,
+        });
+        if (options.openWildcardsSection) {
+            const section = activeModalElement?.querySelector('.wildcard-section');
+            section?.scrollIntoView?.({ block: 'start' });
+        }
+    }
     versionsTabController.load({ eager: true });
     setupTagTooltip();
     setupTagEditMode(modelType);
@@ -786,6 +1176,12 @@ export async function showModelModal(model, modelType) {
     setupVersionNameEditing(modelWithFullData.file_path);
     setupBaseModelEditing(modelWithFullData.file_path);
     setupFileNameEditing(modelWithFullData.file_path);
+    setupCreatorEditing({
+        filePath: modelWithFullData.file_path,
+        modelType,
+        creator: modelWithFullData.civitai?.creator || null,
+        modalElement: document.getElementById(modalId),
+    });
     setupEventHandlers(modelWithFullData.file_path, modelType);
     setupNavigationShortcuts(modelType);
     updateNavigationControls();
@@ -814,7 +1210,7 @@ export async function showModelModal(model, modelType) {
     const customImages = modelWithFullData.civitai?.customImages || [];
     // Combine images - regular images first, then custom images
     const allImages = [...regularImages, ...customImages];
-    loadExampleImages(allImages, modelWithFullData.sha256);
+    loadExampleImages(allImages, modelWithFullData.sha256, modelWithFullData.preview_url || '');
 }
 
 function renderLoraSpecificContent(lora, escapedWords) {
@@ -832,8 +1228,9 @@ function renderLoraSpecificContent(lora, escapedWords) {
                         <option value="clip_strength">${translate('modals.model.usageTips.clipStrength', {}, 'Clip Strength')}</option>
                         <option value="clip_skip">${translate('modals.model.usageTips.clipSkip', {}, 'Clip Skip')}</option>
                     </select>
-                    <input type="number" id="preset-value" step="0.01" placeholder="${translate('modals.model.usageTips.valuePlaceholder', {}, 'Value')}" style="display:none;">
-                    <button class="add-preset-btn">${translate('modals.model.usageTips.add', {}, 'Add')}</button>
+                    <!-- autofill opt-out attrs prevent password managers / email-alias extensions from attaching popups -->
+                    <input type="number" id="preset-value" step="0.01" placeholder="${translate('modals.model.usageTips.valuePlaceholder', {}, 'Value')}" style="display:none;" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other">
+                    <button class="add-preset-btn" disabled>${translate('modals.model.usageTips.add', {}, 'Add')}</button>
                 </div>
                 <div class="preset-tags">
                     ${renderPresetTags(parsePresets(lora.usage_tips))}
@@ -889,17 +1286,33 @@ function setupEventHandlers(filePath, modelType) {
                     window.open(target.dataset.hfUrl, '_blank', 'noopener,noreferrer');
                 }
                 break;
+            case 'view-model-source':
+                if (target.dataset.sourceUrl) {
+                    openModelSource(target.dataset.sourceUrl);
+                }
+                break;
+            case 'edit-creator':
+            case 'add-creator':
+                modalElement._creatorPicker?.open(target);
+                break;
             case 'view-creator':
+                modalElement._creatorPicker?.close({ restoreFocus: false });
                 const username = target.dataset.username;
                 if (username) {
                     const host = state.global.settings.civitai_host || 'civitai.com';
-                    window.open(`https://${host}/user/${username}`, '_blank');
+                    window.open(`https://${host}/user/${encodeURIComponent(username)}`, '_blank');
                 }
                 break;
             case 'open-file-location':
                 const filePath = target.dataset.filepath || getModalFilePath();
                 if (filePath) {
                     openFileLocation(filePath);
+                }
+                break;
+            case 'open-sidecar-location':
+                const sidecarModelPath = target.dataset.filepath || getModalFilePath();
+                if (sidecarModelPath) {
+                    openSidecarLocation(sidecarModelPath);
                 }
                 break;
             case 'nav-prev':
@@ -910,6 +1323,23 @@ function setupEventHandlers(filePath, modelType) {
                 break;
             case 'send-to-workflow':
                 handleSendToWorkflow(target, modelType);
+                break;
+            case 'toggle-wildcard':
+                handleWildcardHeaderToggle(target);
+                break;
+            case 'wildcard-settings':
+                openWildcardActivationSettings('modelModal');
+                break;
+            case 'delete-model':
+                handleDeleteModel();
+                break;
+            case 'copy-hash':
+                if (target.dataset.hash) {
+                    copyToClipboard(target.dataset.hash, target.dataset.toast || 'Hash copied to clipboard');
+                }
+                break;
+            case 'calculate-hash':
+                handleCalculateHash(target.closest('.hash-entry--pending'));
                 break;
         }
     }
@@ -1033,6 +1463,11 @@ function setupLoraSpecificFields(filePath) {
 
     if (!presetSelector || !presetValue || !addPresetBtn || !presetTags) return;
 
+    // Add button stays disabled until both a parameter and a value are provided
+    const updateAddPresetButtonState = () => {
+        addPresetBtn.disabled = !(presetSelector.value && presetValue.value.trim());
+    };
+
     presetSelector.addEventListener('change', function () {
         const selected = this.value;
         if (selected) {
@@ -1058,12 +1493,16 @@ function setupLoraSpecificFields(filePath) {
         } else {
             presetValue.style.display = 'none';
         }
+        updateAddPresetButtonState();
     });
+
+    presetValue.addEventListener('input', updateAddPresetButtonState);
 
     addPresetBtn.addEventListener('click', async function () {
         const key = presetSelector.value;
-        const value = presetValue.value;
+        const value = presetValue.value.trim();
 
+        // Unreachable via UI while the button is disabled; kept as a safety net
         if (!key || !value) return;
 
         const currentPath = resolveFilePath();
@@ -1078,9 +1517,11 @@ function setupLoraSpecificFields(filePath) {
             document.querySelector(`.model-card[data-filepath="${escapedFilePath}"]`);
         const currentPresets = parsePresets(loraCard?.dataset.usage_tips);
 
+        let isUpdate;
         if (key === 'strength_range') {
             const rangeMatch = value.match(/^(-?\d*\.?\d+)\s*[-~]\s*(-?\d*\.?\d+)$/);
             if (rangeMatch) {
+                isUpdate = 'strength_min' in currentPresets || 'strength_max' in currentPresets;
                 currentPresets['strength_min'] = parseFloat(rangeMatch[1]);
                 currentPresets['strength_max'] = parseFloat(rangeMatch[2]);
             } else {
@@ -1088,17 +1529,36 @@ function setupLoraSpecificFields(filePath) {
                 return;
             }
         } else {
-            currentPresets[key] = parseFloat(value);
+            const numericValue = parseFloat(value);
+            if (!Number.isFinite(numericValue)) {
+                showToast('modals.model.usageTips.invalidValue', {}, 'error', 'Please enter a valid number');
+                return;
+            }
+            isUpdate = key in currentPresets;
+            currentPresets[key] = numericValue;
         }
         const newPresetsJson = JSON.stringify(currentPresets);
 
-        await getModelApiClient().saveModelMetadata(currentPath, { usage_tips: newPresetsJson });
+        try {
+            await getModelApiClient().saveModelMetadata(currentPath, { usage_tips: newPresetsJson });
+        } catch (error) {
+            console.error('Failed to save preset parameter:', error);
+            showToast('modals.model.usageTips.saveFailed', {}, 'error', 'Failed to save preset parameter');
+            return;
+        }
 
         presetTags.innerHTML = renderPresetTags(currentPresets);
+        showToast(
+            isUpdate ? 'modals.model.usageTips.updated' : 'modals.model.usageTips.added',
+            {},
+            'success',
+            isUpdate ? 'Preset parameter updated' : 'Preset parameter added'
+        );
 
         presetSelector.value = '';
         presetValue.value = '';
         presetValue.style.display = 'none';
+        addPresetBtn.disabled = true;
     });
 
     // Add keydown event for preset value
@@ -1172,7 +1632,7 @@ function setupNavigationShortcuts(modelType) {
     navigationModelType = modelType;
 
     navigationKeyHandler = (event) => {
-        if (shouldIgnoreNavigationKey(event)) return;
+        if (shouldIgnoreNavigationKey(event) || modalElement.querySelector('dialog[open]')) return;
 
         if (event.key === 'ArrowLeft') {
             event.preventDefault();
@@ -1180,10 +1640,109 @@ function setupNavigationShortcuts(modelType) {
         } else if (event.key === 'ArrowRight') {
             event.preventDefault();
             handleDirectionalNavigation('next', navigationModelType);
+        } else if (event.key === 'Delete') {
+            event.preventDefault();
+            handleDeleteModel();
         }
     };
 
     document.addEventListener('keydown', navigationKeyHandler);
+}
+
+/**
+ * Quick activation action in the wildcard modal header. First-time activation
+ * collects reference settings; later activations reuse the saved mapping.
+ */
+async function handleWildcardHeaderToggle(button) {
+    const modalElement = document.getElementById('modelModal');
+    const modelData = modalElement?._modelData;
+    const filePath = modelData?.file_path || getModalFilePath();
+    if (!filePath || button.disabled) return;
+
+    const wasActive = button.dataset.active === 'true';
+    if (!wasActive && !modelData?.activated_at) {
+        openWildcardActivationSettings('modelModal');
+        return;
+    }
+
+    button.disabled = true;
+    try {
+        const apiClient = getModelApiClient('wildcards');
+        const result = wasActive
+            ? await apiClient.deactivate(filePath)
+            : await apiClient.activate(filePath);
+        const updated = {
+            ...(modelData || {}),
+            ...(result?.resource || {}),
+            active: result?.resource?.active ?? !wasActive,
+        };
+        applyWildcardModelUpdate(updated);
+        showToast(
+            wasActive ? 'wildcards.messages.deactivated' : 'wildcards.messages.activated',
+            {},
+            'success',
+        );
+    } catch (error) {
+        if (error.payload?.conflicts?.length) {
+            openWildcardActivationSettings('modelModal', error);
+        } else {
+            showToast(error.message || 'Wildcard activation failed', {}, 'error');
+        }
+    } finally {
+        button.disabled = false;
+    }
+}
+
+function applyWildcardModelUpdate(updated) {
+    const modalElement = document.getElementById('modelModal');
+    if (!modalElement || !updated) return;
+    const next = {
+        ...(modalElement._modelData || {}),
+        ...updated,
+    };
+    modalElement._modelData = next;
+    const toggle = modalElement.querySelector('[data-action="toggle-wildcard"]');
+    if (toggle) updateWildcardHeaderToggle(toggle, next.active === true);
+    syncWildcardCardState(next.file_path, next.active === true);
+    refreshWildcardSection(next);
+}
+
+function updateWildcardHeaderToggle(button, active) {
+    button.dataset.active = String(active);
+    button.classList.toggle('is-active', active);
+    const label = translate(
+        active ? 'wildcards.actions.deactivate' : 'wildcards.actions.activate',
+        {},
+        active ? 'Deactivate' : 'Activate',
+    );
+    button.title = label;
+    button.setAttribute('aria-label', label);
+}
+
+function refreshWildcardSection(updated) {
+    const section = document.querySelector('#modelModal .wildcard-section');
+    if (!section) return;
+    const viewState = section._wildcardViewState || {
+        expanded: section.classList.contains('is-expanded'),
+    };
+    section.outerHTML = renderWildcardSection(updated, { expanded: viewState.expanded });
+    setupWildcardSection({
+        model: updated,
+        modalId: 'modelModal',
+        onRefresh: applyWildcardModelUpdate,
+        viewState,
+    });
+}
+
+/**
+ * Open the shared delete confirmation for the model currently shown in the
+ * modal. Showing the delete modal replaces this modal (ModalManager only
+ * keeps one modal open), which also unregisters these shortcuts.
+ */
+function handleDeleteModel() {
+    const filePath = getModalFilePath();
+    if (!filePath) return;
+    showDeleteModal(filePath);
 }
 
 async function handleDirectionalNavigation(direction, modelType) {
@@ -1245,6 +1804,37 @@ async function openFileLocation(filePath) {
         }
     } catch (err) {
         showToast('modals.model.openFileLocation.failed', {}, 'error');
+    }
+}
+
+/**
+ * Call backend to open the model's .metadata.json sidecar location
+ * @param {string} filePath model file path (backend derives the sidecar path)
+ */
+async function openSidecarLocation(filePath) {
+    try {
+        const resp = await fetch('/api/lm/models/open-sidecar-location', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ 'file_path': filePath })
+        });
+        if (!resp.ok) throw new Error('Failed to open sidecar location');
+
+        const data = await resp.json();
+
+        if (data.mode === 'clipboard' && data.path) {
+            try {
+                await navigator.clipboard.writeText(data.path);
+                showToast('modals.model.openSidecarLocation.copied', { path: data.path }, 'success');
+            } catch (clipboardErr) {
+                console.warn('Clipboard API not available:', clipboardErr);
+                showToast('modals.model.openSidecarLocation.clipboardFallback', { path: data.path }, 'info');
+            }
+        } else {
+            showToast('modals.model.openSidecarLocation.success', {}, 'success');
+        }
+    } catch (err) {
+        showToast('modals.model.openSidecarLocation.failed', {}, 'error');
     }
 }
 
@@ -1310,13 +1900,15 @@ async function handleSendToWorkflow(target, modelType) {
         const name = currentFileName.replace(/\.[^.]+$/, '');
         const embeddingCode = folder ? `embedding:${folder}/${name}` : `embedding:${name}`;
         await sendEmbeddingToWorkflow(embeddingCode);
+    } else if (modelType === MODEL_TYPES.WORKFLOW) {
+        // Workflow send loads the whole graph document into ComfyUI.
+        await sendWorkflowToComfy(filePath);
     }
 }
 
 // Export the model modal API
 const modelModal = {
     show: showModelModal,
-    toggleShowcase,
     scrollToTop
 };
 

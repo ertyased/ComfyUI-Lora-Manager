@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -15,8 +16,10 @@ from typing import (
     cast,
 )
 
-from ..utils.constants import NSFW_LEVELS
+from ..utils.constants import MODEL_FILE_EXTENSIONS, NSFW_LEVELS
+from ..utils.trigger_words import iter_trigger_words
 from ..utils.utils import fuzzy_match as default_fuzzy_match
+from .wildcard_parser import SUPPORTED_ARTIFACT_EXTENSIONS
 import time
 import logging
 
@@ -24,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_CIVITAI_MODEL_TYPE = "LORA"
+SEARCH_FILE_EXTENSIONS = MODEL_FILE_EXTENSIONS | set(SUPPORTED_ARTIFACT_EXTENSIONS)
 
 
 def _coerce_to_str(value: Any) -> Optional[str]:
@@ -423,6 +427,24 @@ class ModelFilterSet:
         return items
 
 
+def strip_model_file_extension(value: str) -> str:
+    """Drop a trailing model or wildcard-artifact extension from a search term.
+
+    Cached ``file_name`` values and relative-path search both store names
+    without their extension, so a filename copied from a file manager
+    (``"my_lora_v1.safetensors"``) would never match unless the query is
+    normalized the same way. Only recognized extensions are stripped, leaving
+    names that merely contain a dot (``"v1.5"``) untouched.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+
+    stem, extension = os.path.splitext(value)
+    if stem and extension.lower() in SEARCH_FILE_EXTENSIONS:
+        return stem
+    return value
+
+
 class SearchStrategy:
     """Encapsulates text and fuzzy matching behaviour for model queries."""
 
@@ -432,6 +454,8 @@ class SearchStrategy:
         "tags": False,
         "recursive": True,
         "creator": False,
+        "trigger_words": False,
+        "wildcard_keys": False,
     }
 
     def __init__(
@@ -457,7 +481,21 @@ class SearchStrategy:
         if not search_term:
             return list(data)
 
+        # Users often paste a filename straight from the file manager, complete
+        # with its extension. Normalize once so every match branch (file name,
+        # title, tags, creator, trigger words, wildcard keys) sees the same
+        # extension-free query the cache stores.
+        if isinstance(search_term, str):
+            search_term = strip_model_file_extension(search_term.strip())
+        if not search_term:
+            return list(data)
+
         search_lower = search_term.lower()
+        wildcard_key_search = (
+            self._normalize_wildcard_key_search(search_term)
+            if options.get("wildcard_keys", False)
+            else ""
+        )
         results: List[Dict[str, Any]] = []
 
         for item in data:
@@ -494,7 +532,88 @@ class SearchStrategy:
                     results.append(item)
                     continue
 
+            if wildcard_key_search and any(
+                self._matches_wildcard_key(entry, wildcard_key_search)
+                for entry in item.get("entries", []) or []
+            ):
+                results.append(item)
+                continue
+
+            # Trigger words are deliberately substring-only (never fuzzy): one
+            # library entry can declare dozens of them, so fuzzy matching would
+            # run the sequence matcher over every word of every entry and take
+            # seconds on large libraries. Users paste trigger words from a
+            # prompt, so substring semantics also matches how they search.
+            # Provenance does not matter: CivitAI/CivArchive sync, a
+            # HuggingFace/ModelScope model card, AI enrichment and manual edits
+            # all land in the same ``civitai.trainedWords`` field.
+            if options.get("trigger_words", False):
+                civitai = item.get("civitai")
+                if isinstance(civitai, dict) and any(
+                    self._matches(word, search_term, search_lower, fuzzy=False)
+                    for word in iter_trigger_words(civitai)
+                ):
+                    results.append(item)
+                    continue
+
+            # Hash/id search is always exact (never fuzzy) and always on: it
+            # matches the full sha256, its autov2 prefix (first 10 chars),
+            # the autov3 hash, or the Civitai model/version ids. Exact-match
+            # semantics mean it adds no noise to ordinary keyword searches.
+            hash_query = search_lower.strip()
+            if hash_query and self._matches_hash(item, hash_query):
+                results.append(item)
+                continue
+
         return results
+
+    @staticmethod
+    def _normalize_wildcard_key_search(search_term: str) -> str:
+        normalized = search_term.strip()
+        if (
+            len(normalized) > 4
+            and normalized.startswith("__")
+            and normalized.endswith("__")
+        ):
+            normalized = normalized[2:-2]
+        return normalized.replace("\\", "/").strip("/").lower()
+
+    @staticmethod
+    def _matches_wildcard_key(entry: Any, normalized_search: str) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        for field in ("key", "effective_key"):
+            candidate = entry.get(field)
+            if not isinstance(candidate, str):
+                continue
+            normalized_candidate = candidate.replace("\\", "/").strip("/").lower()
+            if normalized_search in normalized_candidate:
+                return True
+        return False
+
+    def _matches_hash(self, item: Dict[str, Any], hash_query: str) -> bool:
+        """Exact-match the normalized query against the item's known hashes."""
+        sha256 = item.get("sha256")
+        sha256_lower = sha256.lower() if isinstance(sha256, str) else ""
+        if sha256_lower and hash_query in (sha256_lower, sha256_lower[:10]):
+            return True
+        # autov3 is None when unchecked and "" when checked but unavailable
+        autov3 = item.get("autov3")
+        if isinstance(autov3, str) and autov3 and hash_query == autov3.lower():
+            return True
+        civitai = item.get("civitai")
+        if isinstance(civitai, dict):
+            # A model card corresponds to one Civitai version: `modelId` is
+            # the model id (may match several cards when the library holds
+            # multiple versions), `id` is the version id (unique per card).
+            for key in ("modelId", "model_id", "id"):
+                value = civitai.get(key)
+                if value is None:
+                    continue
+                value_str = str(value).strip()
+                if value_str and value_str != "0" and hash_query == value_str:
+                    return True
+        return False
 
     def _matches(
         self, candidate: str, search_term: str, search_lower: str, fuzzy: bool

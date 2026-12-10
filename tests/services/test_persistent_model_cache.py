@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict
 
@@ -41,8 +42,12 @@ def test_persistent_cache_roundtrip(tmp_path: Path, monkeypatch) -> None:
                 'id': 1,
                 'modelId': 2,
                 'name': 'verA',
+                'publishedAt': '2024-01-02T03:04:05Z',
                 'trainedWords': ['word1'],
-                'creator': {'username': 'artist42'},
+                'creator': {
+                    'username': 'artist42',
+                    'image': 'https://example.com/artist42.png',
+                },
             },
             'license_flags': 13,
         },
@@ -88,10 +93,12 @@ def test_persistent_cache_roundtrip(tmp_path: Path, monkeypatch) -> None:
     first = items[file_a]
     assert first['favorite'] is True
     assert first['civitai']['id'] == 1
+    assert first['civitai']['publishedAt'] == '2024-01-02T03:04:05Z'
     assert first['civitai']['trainedWords'] == ['word1']
     assert first['tags'] == ['alpha', 'beta']
     assert first['metadata_source'] == 'civitai_api'
     assert first['civitai']['creator']['username'] == 'artist42'
+    assert first['civitai']['creator']['image'] == 'https://example.com/artist42.png'
     assert first['civitai_deleted'] is False
     assert first['license_flags'] == 13
 
@@ -109,6 +116,51 @@ def test_persistent_cache_roundtrip(tmp_path: Path, monkeypatch) -> None:
     }
     assert set((sha, path) for sha, path in persisted.hash_rows) == expected_hash_pairs
     assert persisted.excluded_models == excluded
+
+
+def test_persistent_cache_roundtrips_wildcard_index(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv('LORA_MANAGER_DISABLE_PERSISTENT_CACHE', '0')
+    store = PersistentModelCache(db_path=str(tmp_path / 'cache.sqlite'))
+    file_path = (tmp_path / 'colors.txt').as_posix()
+
+    entries = [
+        {
+            'key': 'colors',
+            'source_path': 'colors.txt',
+            'values_count': 2,
+        }
+    ]
+    store.save_cache(
+        'wildcard',
+        [
+            {
+                'file_path': file_path,
+                'file_name': 'colors',
+                'model_name': 'Colors',
+                'sha256': 'hash-colors',
+                'wildcard_format': 'txt',
+                'files': ['colors.txt'],
+                'entries': entries,
+                'errors': ['duplicate key ignored'],
+                'unsupported_files': ['notes.md'],
+                'entry_count': 1,
+                'value_count': 2,
+            }
+        ],
+        {'hash-colors': [file_path]},
+        [],
+    )
+
+    persisted = store.load_cache('wildcard')
+    assert persisted is not None
+    item = persisted.raw_data[0]
+    assert item['wildcard_format'] == 'txt'
+    assert item['files'] == ['colors.txt']
+    assert item['entries'] == entries
+    assert item['errors'] == ['duplicate key ignored']
+    assert item['unsupported_files'] == ['notes.md']
+    assert item['entry_count'] == 1
+    assert item['value_count'] == 2
 
 
 def test_incremental_updates_only_touch_changed_rows(tmp_path: Path, monkeypatch) -> None:
@@ -451,3 +503,147 @@ def test_get_models_missing_autov3_self_terminates_after_marking(tmp_path: Path,
     store.update_single_model('dummy', new_item, old_item=old_item)
 
     assert store.get_models_missing_autov3('dummy') == []
+
+
+# --- which roots still hold cached entries (issue #1146) --------------------
+
+
+def _cache_with_paths(tmp_path: Path, monkeypatch, entries) -> PersistentModelCache:
+    """Build a cache holding ``entries`` (``(model_type, file_path)`` pairs)."""
+
+    import sqlite3
+
+    monkeypatch.setenv('LORA_MANAGER_DISABLE_PERSISTENT_CACHE', '0')
+    db_path = tmp_path / 'roots.sqlite'
+    store = PersistentModelCache(db_path=str(db_path))
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executemany(
+            "INSERT INTO models (model_type, file_path) VALUES (?, ?)", entries
+        )
+        conn.commit()
+    return store
+
+
+def test_roots_with_cached_entries_matches_the_hosts_slash_style(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The configured root may be spelled with backslashes (Windows)."""
+
+    store = _cache_with_paths(
+        tmp_path,
+        monkeypatch,
+        [("lora", "E:/StableDiffusion/cc_models/loras/pack/a.safetensors")],
+    )
+
+    matched = store.roots_with_cached_entries(
+        "lora", ["E:\\StableDiffusion\\cc_models\\loras", "E:\\empty\\loras"]
+    )
+
+    assert matched == {"E:\\StableDiffusion\\cc_models\\loras"}
+
+
+def test_roots_with_cached_entries_compares_whole_path_segments(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``loras-extra`` and ``loras2`` are not inside ``loras``."""
+
+    store = _cache_with_paths(
+        tmp_path,
+        monkeypatch,
+        [
+            ("lora", "E:/loras-extra/a.safetensors"),
+            ("lora", "E:/loras2/b.safetensors"),
+            ("checkpoint", "E:/loras/c.safetensors"),
+        ],
+    )
+
+    assert store.roots_with_cached_entries("lora", ["E:/loras"]) == set()
+    assert store.roots_with_cached_entries("checkpoint", ["E:/loras"]) == {"E:/loras"}
+
+
+def test_roots_with_cached_entries_escapes_like_wildcards(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A directory name may contain ``_``/``%`` without becoming a wildcard."""
+
+    store = _cache_with_paths(
+        tmp_path,
+        monkeypatch,
+        [("lora", "E:/myXloras/a.safetensors"), ("lora", "E:/100%/a.safetensors")],
+    )
+
+    assert store.roots_with_cached_entries("lora", ["E:/my_loras"]) == set()
+    assert store.roots_with_cached_entries("lora", ["E:/100x"]) == set()
+    assert store.roots_with_cached_entries("lora", ["E:/100%"]) == {"E:/100%"}
+
+
+def test_roots_with_cached_entries_raises_when_unknown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No cache, no answer: the caller must not drop roots on a guess."""
+
+    monkeypatch.setenv('LORA_MANAGER_DISABLE_PERSISTENT_CACHE', '1')
+    disabled = PersistentModelCache(db_path=str(tmp_path / 'disabled.sqlite'))
+    with pytest.raises(RuntimeError):
+        disabled.roots_with_cached_entries("lora", ["E:/loras"])
+
+    monkeypatch.setenv('LORA_MANAGER_DISABLE_PERSISTENT_CACHE', '0')
+    missing = PersistentModelCache(db_path=str(tmp_path / 'missing.sqlite'))
+    (tmp_path / 'missing.sqlite').unlink()
+    with pytest.raises(FileNotFoundError):
+        missing.roots_with_cached_entries("lora", ["E:/loras"])
+
+
+def test_roots_with_cached_entries_without_candidates(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv('LORA_MANAGER_DISABLE_PERSISTENT_CACHE', '0')
+    store = PersistentModelCache(db_path=str(tmp_path / 'empty.sqlite'))
+
+    assert store.roots_with_cached_entries("lora", []) == set()
+    assert store.roots_with_cached_entries("lora", ["", "   "]) == set()
+
+
+def test_persistent_cache_adds_published_at_to_legacy_schema(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv('LORA_MANAGER_DISABLE_PERSISTENT_CACHE', '0')
+    db_path = tmp_path / 'legacy-cache.sqlite'
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            'CREATE TABLE models ('
+            'model_type TEXT NOT NULL, file_path TEXT NOT NULL, '
+            'PRIMARY KEY (model_type, file_path))'
+        )
+
+    PersistentModelCache(db_path=str(db_path))
+
+    with sqlite3.connect(db_path) as conn:
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(models)')}
+    assert 'civitai_published_at' in columns
+
+
+def test_published_at_probes_roundtrip_and_prune(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv('LORA_MANAGER_DISABLE_PERSISTENT_CACHE', '0')
+    store = PersistentModelCache(db_path=str(tmp_path / 'probes.sqlite'))
+
+    file_a = (tmp_path / 'a.txt').as_posix()
+    file_b = (tmp_path / 'b.txt').as_posix()
+
+    def entry(path: str) -> Dict[str, Any]:
+        return {
+            'file_path': path,
+            'file_name': Path(path).name,
+            'model_name': Path(path).stem,
+            'folder': '',
+            'tags': [],
+        }
+
+    store.save_cache('lora', [entry(file_a), entry(file_b)], {}, [])
+    store.save_published_at_probes('lora', [file_a, file_b])
+    assert store.load_published_at_probe_paths('lora') == {file_a, file_b}
+    assert store.load_published_at_probe_paths('checkpoint') == set()
+
+    # Probes are upserts, so re-probing the same path is harmless.
+    store.save_published_at_probes('lora', [file_a])
+    assert store.load_published_at_probe_paths('lora') == {file_a, file_b}
+
+    # Removing a model drops its probe so the table tracks the library.
+    store.save_cache('lora', [entry(file_a)], {}, [])
+    assert store.load_published_at_probe_paths('lora') == {file_a}

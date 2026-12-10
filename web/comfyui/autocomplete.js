@@ -10,15 +10,31 @@ import {
     isWildcardCommand,
     isWildcardInfoItem,
 } from "./autocomplete_wildcards.js";
+import { openWildcardManager } from "./wildcard_canvas_api.js";
+import { openWildcardQuickPanel } from "./wildcard_quick_panel.js";
+import { COMMAND_IDS, getCommandShortcutLabel } from "./shortcuts.js";
 import {
     getAutocompleteAppendCommaPreference,
     getAutocompleteAutoFormatPreference,
     getAutocompleteAcceptKeyPreference,
     getLoraActiveFiltersAutocompletePreference,
+    getNodeLoraNameDisplayPreference,
     getPromptTagAutocompletePreference,
     getTagSpaceReplacementPreference,
+    setLoraManagerSettingValue,
 } from "./settings.js";
+import {
+    buildAddedLoraStateMap,
+    createAddedLoraCue,
+    resolveAddedLoraState,
+} from "./lora_added_state.js";
+import { applyLoraSelection, parseLoraCodeTags } from "./lora_selection.js";
 import { showToast } from "./utils.js";
+
+// localStorage key for the one-time "how to disable" hint in the dropdown
+const FIRST_RUN_HINT_DISMISSED_KEY = 'lm:autocomplete-disable-tip-dismissed';
+// localStorage key for the one-time "try active filters search" hint (loras nodes)
+const ACTIVE_FILTERS_HINT_DISMISSED_KEY = 'lm:activefilters-tip-dismissed';
 
 // Command definitions for category filtering
 const TAG_COMMANDS = {
@@ -37,14 +53,14 @@ const TAG_COMMANDS = {
         type: 'toggle_setting',
         settingId: 'loramanager.prompt_tag_autocomplete',
         value: true,
-        label: 'Autocomplete: ON',
+        label: 'Turn autocomplete ON',
         condition: () => !getPromptTagAutocompletePreference()
     },
     '/noautocomplete': {
         type: 'toggle_setting',
         settingId: 'loramanager.prompt_tag_autocomplete',
         value: false,
-        label: 'Autocomplete: OFF',
+        label: 'Turn autocomplete OFF',
         condition: () => getPromptTagAutocompletePreference()
     },
 };
@@ -55,7 +71,7 @@ const LORAS_COMMANDS = {
         type: 'toggle_setting',
         settingId: 'loramanager.lora_active_filters_autocomplete',
         value: true,
-        label: 'Active Filters: ON',
+        label: 'Turn active filters search ON',
         feedbackSummary: 'Active Filters Search: ON',
         feedbackDetail: 'LoRA autocomplete now searches within the active filters of the LoRA Manager page.',
         condition: () => !getLoraActiveFiltersAutocompletePreference()
@@ -64,31 +80,33 @@ const LORAS_COMMANDS = {
         type: 'toggle_setting',
         settingId: 'loramanager.lora_active_filters_autocomplete',
         value: false,
-        label: 'Active Filters: OFF',
+        label: 'Turn active filters search OFF',
         feedbackSummary: 'Active Filters Search: OFF',
         feedbackDetail: 'LoRA autocomplete searches the full library again.',
         condition: () => getLoraActiveFiltersAutocompletePreference()
     },
 };
 
-// Category display information
+// Category display information. Colours are intentionally absent: the badge
+// hue is derived from the category class in lm_styles.css so it adapts to the
+// active ComfyUI theme.
 const CATEGORY_INFO = {
-    0: { bg: 'rgba(0, 155, 230, 0.2)', text: '#4bb4ff', label: 'General' },
-    1: { bg: 'rgba(255, 138, 139, 0.2)', text: '#ffc3c3', label: 'Artist' },
-    3: { bg: 'rgba(199, 151, 255, 0.2)', text: '#ddc9fb', label: 'Copyright' },
-    4: { bg: 'rgba(53, 198, 74, 0.2)', text: '#93e49a', label: 'Character' },
-    5: { bg: 'rgba(234, 208, 132, 0.2)', text: '#f7e7c3', label: 'Meta' },
-    7: { bg: 'rgba(0, 155, 230, 0.2)', text: '#4bb4ff', label: 'General' },
-    8: { bg: 'rgba(255, 138, 139, 0.2)', text: '#ffc3c3', label: 'Artist' },
-    10: { bg: 'rgba(199, 151, 255, 0.2)', text: '#ddc9fb', label: 'Copyright' },
-    11: { bg: 'rgba(53, 198, 74, 0.2)', text: '#93e49a', label: 'Character' },
-    12: { bg: 'rgba(237, 137, 54, 0.2)', text: '#f6ad55', label: 'Species' },
-    14: { bg: 'rgba(234, 208, 132, 0.2)', text: '#f7e7c3', label: 'Meta' },
-    15: { bg: 'rgba(72, 187, 120, 0.2)', text: '#68d391', label: 'Lore' },
+    0: { label: 'General', slug: 'general' },
+    1: { label: 'Artist', slug: 'artist' },
+    3: { label: 'Copyright', slug: 'copyright' },
+    4: { label: 'Character', slug: 'character' },
+    5: { label: 'Meta', slug: 'meta' },
+    7: { label: 'General', slug: 'general' },
+    8: { label: 'Artist', slug: 'artist' },
+    10: { label: 'Copyright', slug: 'copyright' },
+    11: { label: 'Character', slug: 'character' },
+    12: { label: 'Species', slug: 'species' },
+    14: { label: 'Meta', slug: 'meta' },
+    15: { label: 'Lore', slug: 'lore' },
 };
 
-// Format post count with K/M suffix
-function formatPostCount(count) {
+// Format result counts with K/M suffix
+function formatCompactCount(count) {
     if (count >= 1000000) {
         return (count / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
     } else if (count >= 1000) {
@@ -222,8 +240,20 @@ function formatAutocompleteInsertion(text = '') {
     return getAutocompleteAppendCommaPreference() ? `${trimmed},` : `${trimmed} `;
 }
 
+// Matches a complete <lora:name:strength[:clip_strength]> tag. Kept
+// permissive on the strength fields (mirrors the backend parser) so tags
+// are still protected while the user is mid-edit.
+const LORA_TAG_PATTERN = /(<lora:[^:>]+:[^:>]+(?::[^:>]+)?>)/gi;
+
 function normalizeAutocompleteSegment(segment = '') {
-    return segment.replace(/\s+/g, ' ').trim();
+    // Collapse whitespace only outside <lora:...> tags: names inside the tags
+    // may legitimately contain repeated spaces (e.g. "test -  0021"), and
+    // collapsing them breaks file resolution at runtime.
+    return segment
+        .split(LORA_TAG_PATTERN)
+        .map((part, index) => (index % 2 === 1 ? part : part.replace(/\s+/g, ' ')))
+        .join('')
+        .trim();
 }
 
 export function formatAutocompleteTextOnBlur(text = '') {
@@ -236,6 +266,12 @@ export function formatAutocompleteTextOnBlur(text = '') {
         .map((line) => {
             if (!line.trim()) {
                 return '';
+            }
+
+            // Comment lines are notes, not prompt text: formatting must not
+            // rewrite their commas or spacing.
+            if (line.trimStart().startsWith('//')) {
+                return line;
             }
 
             const cleanedSegments = line
@@ -273,6 +309,112 @@ function createAutocompleteMetadataBase(textWidgetName = 'text') {
         version: AUTOCOMPLETE_METADATA_VERSION,
         textWidgetName,
     };
+}
+
+const AUTOCOMPLETE_METADATA_WIDGET_PREFIX = '__lm_autocomplete_meta_';
+const LORA_MANAGER_WIDGET_IDS_PROPERTY = '__lm_widget_ids'; // Must match vue-widgets/src/main.ts
+
+/**
+ * Return a copy of an autocomplete metadata value without the lastAccepted
+ * boundary. lastAccepted carries insertedText/textSnapshot (old prompt text)
+ * and is session-only state; it must not leak into exported workflow JSON.
+ * Values without lastAccepted are returned as-is.
+ *
+ * @param {*} value - Widget metadata value (or any other widget value)
+ * @returns {*} The stripped copy, or the original value when untouched
+ */
+export function stripAutocompleteLastAccepted(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return value;
+    }
+    if (!('lastAccepted' in value)) {
+        return value;
+    }
+    const stripped = { ...value };
+    delete stripped.lastAccepted;
+    return stripped;
+}
+
+/**
+ * Strip lastAccepted from autocomplete metadata widgets on a serialized
+ * node's widgets_values / widgets_values_named. Array entries are aligned
+ * via properties.__lm_widget_ids (written by the extension's onSerialize).
+ * Operates on graph.serialize() output, which is already a deep copy.
+ *
+ * @param {Array} nodes - Serialized node array
+ */
+function stripAutocompleteMetadataFromNodes(nodes) {
+    if (!Array.isArray(nodes)) {
+        return;
+    }
+
+    for (const node of nodes) {
+        if (!node || typeof node !== 'object') {
+            continue;
+        }
+
+        const widgetIds = node.properties?.[LORA_MANAGER_WIDGET_IDS_PROPERTY];
+        if (Array.isArray(node.widgets_values) && Array.isArray(widgetIds)) {
+            for (let i = 0; i < node.widgets_values.length && i < widgetIds.length; i++) {
+                if (typeof widgetIds[i] === 'string'
+                    && widgetIds[i].startsWith(AUTOCOMPLETE_METADATA_WIDGET_PREFIX)) {
+                    node.widgets_values[i] = stripAutocompleteLastAccepted(node.widgets_values[i]);
+                }
+            }
+        }
+
+        const named = node.widgets_values_named;
+        if (named && typeof named === 'object') {
+            for (const [key, value] of Object.entries(named)) {
+                if (key.startsWith(AUTOCOMPLETE_METADATA_WIDGET_PREFIX)) {
+                    named[key] = stripAutocompleteLastAccepted(value);
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Strip lastAccepted from autocomplete metadata widgets in a graphToPrompt()
+ * result (both the workflow document and the API prompt). Used by the widget
+ * bundle to keep exported workflows free of old prompt text while leaving
+ * live node state untouched.
+ *
+ * @param {*} result - graphToPrompt() result: { workflow, output }
+ * @returns {*} The same result object, with metadata entries replaced in place
+ */
+export function stripAutocompleteMetadataFromPromptResult(result) {
+    if (!result || typeof result !== 'object') {
+        return result;
+    }
+
+    const workflow = result.workflow;
+    if (workflow && typeof workflow === 'object') {
+        stripAutocompleteMetadataFromNodes(workflow.nodes);
+        const subgraphs = workflow.definitions?.subgraphs;
+        if (Array.isArray(subgraphs)) {
+            for (const subgraph of subgraphs) {
+                stripAutocompleteMetadataFromNodes(subgraph?.nodes);
+            }
+        }
+    }
+
+    const output = result.output;
+    if (output && typeof output === 'object') {
+        for (const nodeOutput of Object.values(output)) {
+            const inputs = nodeOutput?.inputs;
+            if (!inputs || typeof inputs !== 'object') {
+                continue;
+            }
+            for (const [key, value] of Object.entries(inputs)) {
+                if (key.startsWith(AUTOCOMPLETE_METADATA_WIDGET_PREFIX)) {
+                    inputs[key] = stripAutocompleteLastAccepted(value);
+                }
+            }
+        }
+    }
+
+    return result;
 }
 
 function createDefaultBehavior(modelType) {
@@ -462,14 +604,25 @@ class AutoComplete {
         this.selectedIndex = -1;
         this.hasManualSelection = false;
         this.items = [];
+        // Relative path -> library title, filled from `items` in the
+        // relative-paths response when the node rows show model names.
+        this.itemModelNames = new Map();
+        // Snapshot of the LoRA names already on the node, refreshed per render
+        // so the "already added" cue cannot go stale between keystrokes.
+        this.addedLoraStatesForRender = null;
         this.debounceTimer = null;
         this.isVisible = false;
         this.currentSearchTerm = '';
         this.wildcardMeta = null;
+        this.wildcardValueCounts = new Map();
         this.previewTooltip = null;
         this.previewTooltipPromise = null;
         this.searchType = null;
         this.suppressAutocompleteOnce = false;
+
+        // Discoverability hints state
+        this.commandListFooter = null;   // State hint shown below the slash command list
+        this.firstRunHint = null;        // One-time "how to disable" bar inside the dropdown
 
         // Virtual scrolling state
         this.virtualScrollOffset = 0;
@@ -503,22 +656,17 @@ class AutoComplete {
     
     createDropdown() {
         this.dropdown = document.createElement('div');
-        this.dropdown.className = 'comfy-autocomplete-dropdown';
+        // `lm-popover` resolves the LM theme tokens against the app menu
+        // palette; all colours/borders come from lm_styles.css.
+        this.dropdown.className = 'lm-popover comfy-autocomplete-dropdown';
 
-        // Apply new color scheme
         this.dropdown.style.cssText = `
             position: absolute;
             z-index: 10000;
             overflow: hidden;
-            background-color: rgba(40, 44, 52, 0.95);
-            border: 1px solid rgba(226, 232, 240, 0.2);
-            border-radius: 8px;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
             display: none;
             min-width: 200px;
             width: auto;
-            backdrop-filter: blur(8px);
-            -webkit-backdrop-filter: blur(8px);
         `;
 
         if (this.options.enableVirtualScroll) {
@@ -542,46 +690,6 @@ class AutoComplete {
             this.scrollContainer.appendChild(this.contentContainer);
             this.dropdown.appendChild(this.scrollContainer);
         }
-
-        // Custom scrollbar styles with new color scheme
-        const style = document.createElement('style');
-        style.textContent = `
-            .comfy-autocomplete-dropdown::-webkit-scrollbar {
-                width: 8px;
-            }
-            .comfy-autocomplete-dropdown::-webkit-scrollbar-track {
-                background: rgba(40, 44, 52, 0.3);
-                border-radius: 4px;
-            }
-            .comfy-autocomplete-dropdown::-webkit-scrollbar-thumb {
-                background: rgba(226, 232, 240, 0.2);
-                border-radius: 4px;
-            }
-            .comfy-autocomplete-dropdown::-webkit-scrollbar-thumb:hover {
-                background: rgba(226, 232, 240, 0.4);
-            }
-            .comfy-autocomplete-scroll-container::-webkit-scrollbar {
-                width: 8px;
-            }
-            .comfy-autocomplete-scroll-container::-webkit-scrollbar-track {
-                background: rgba(40, 44, 52, 0.3);
-                border-radius: 4px;
-            }
-            .comfy-autocomplete-scroll-container::-webkit-scrollbar-thumb {
-                background: rgba(226, 232, 240, 0.2);
-                border-radius: 4px;
-            }
-            .comfy-autocomplete-scroll-container::-webkit-scrollbar-thumb:hover {
-                background: rgba(226, 232, 240, 0.4);
-            }
-            .comfy-autocomplete-loading {
-                padding: 12px;
-                text-align: center;
-                color: rgba(226, 232, 240, 0.5);
-                font-size: 12px;
-            }
-        `;
-        document.head.appendChild(style);
 
         // Append to body to avoid overflow issues
         document.body.appendChild(this.dropdown);
@@ -774,6 +882,13 @@ class AutoComplete {
 
         // For prompt model type, check if we're searching embeddings, commands, or tags
         if (this.modelType === 'prompt') {
+            // Comment lines are annotations for the user, not prompt text: no
+            // suggestions belong inside one.
+            if (this._caretIsOnCommentLine(value)) {
+                this.hide();
+                return;
+            }
+
             const match = rawSearchTerm.match(/^emb:(.*)$/i);
             if (match) {
                 // User typed "emb:" prefix - always allow embeddings search
@@ -829,19 +944,16 @@ class AutoComplete {
                     searchTerm = rawSearchTerm;
                     this.searchType = 'custom_words';
                 } else {
-                    // No command and setting disabled - no autocomplete for direct typing
+                    // No command and setting disabled - no autocomplete for direct typing.
+                    // Re-enable discovery is covered by the command-list footer,
+                    // the node context menu and the settings tooltip.
                     this.hide();
                     return;
                 }
             }
         }
 
-        const allowEmptyWildcardSearch =
-            this.modelType === 'prompt' &&
-            this.searchType === 'wildcards' &&
-            searchTerm.length === 0;
-
-        if (!allowEmptyWildcardSearch && searchTerm.length < this.options.minChars) {
+        if (searchTerm.length < this.options.minChars) {
             this.hide();
             return;
         }
@@ -854,6 +966,24 @@ class AutoComplete {
     
     getSearchTerm(value) {
         return this.getActiveSearchRange(value).text;
+    }
+
+    /**
+     * Whether the caret sits on a `//` comment line.
+     *
+     * The prompt nodes drop a comment line before encoding, so none of it is
+     * prompt text — not even the part after a comma, where the regular token
+     * parser would otherwise see a fresh token and offer suggestions.
+     */
+    _caretIsOnCommentLine(value = null) {
+        const currentValue = typeof value === 'string' ? value : this.inputElement.value;
+        const caretPos = this.getCaretPosition();
+        const beforeCursor = this.helper.getBeforeCursor() ?? currentValue.substring(0, caretPos);
+        const lineStart = Math.max(
+            beforeCursor.lastIndexOf('\n'),
+            beforeCursor.lastIndexOf('\r')
+        ) + 1;
+        return beforeCursor.slice(lineStart).trimStart().startsWith('//');
     }
 
     getActiveSearchRange(value = null) {
@@ -911,6 +1041,19 @@ class AutoComplete {
             };
         }
 
+        // A `//` line is a comment the nodes drop before encoding, so the
+        // leading slash must not open the command list. Anything typed after
+        // the marker is ordinary comment text, not a search term.
+        if (trimmedText.startsWith('//')) {
+            return {
+                start: trimmedStart,
+                trimmedStart,
+                rawText: trimmedText,
+                text: trimmedText,
+                tokenType: 'comment',
+            };
+        }
+
         const commandOffset = trimmedText.startsWith('/')
             ? 0
             : trimmedText.lastIndexOf(' /');
@@ -927,7 +1070,7 @@ class AutoComplete {
             };
         }
 
-        const wildcardMatch = trimmedText.match(/(?:^|\s)(__[\w\s.\-+/*\\]+?__)$/);
+        const wildcardMatch = trimmedText.match(/(?:^|\s)(__.+?__)$/);
         if (wildcardMatch) {
             const wildcardText = wildcardMatch[1];
             const wildcardOffset = trimmedText.lastIndexOf(wildcardText);
@@ -1308,88 +1451,132 @@ class AutoComplete {
     }
 
     /**
-     * Build a URL-encoded query string from the LoRA Manager page's active
-     * filters in localStorage, or null when not applicable.
+     * Return the query flag that tells the backend to inject the LoRA Manager
+     * page's active filters (stored server-side) into the search, or null when
+     * not applicable. The filters themselves are synced to the backend by the
+     * manager page, so this works across browsers/origins where localStorage
+     * is not shared.
      */
     _getActiveLoraFilters() {
         if (this.modelType !== 'loras' || !getLoraActiveFiltersAutocompletePreference()) {
             return null;
         }
+        return 'use_active_filters=true';
+    }
+
+    /**
+     * Whether the node rows show library titles.
+     *
+     * Title matching follows the existing label setting instead of adding a new
+     * toggle: the default "File Name" mode keeps the historical filename-only
+     * search (and therefore the same request URL and payload). Only a user who
+     * chose to read the node by model name gets title matches.
+     */
+    _shouldUseLoraTitles() {
+        if (this.modelType !== 'loras') {
+            return false;
+        }
         try {
-            const params = new URLSearchParams();
-
-            const folder = localStorage.getItem('lora_manager_loras_activeFolder');
-            const recursiveRaw = localStorage.getItem('lora_manager_loras_recursiveSearch');
-            const recursive = recursiveRaw === null ? true : recursiveRaw.toLowerCase() === 'true';
-
-            if (folder && folder !== 'null') {
-                params.append('folder', folder);
-            } else if (!recursive) {
-                // Root folder with recursion disabled mirrors the page list,
-                // which matches only root-level files via folder=''.
-                params.append('folder', '');
-            }
-
-            const raw = localStorage.getItem('lora_manager_loras_filters');
-            if (raw) {
-                const filters = JSON.parse(raw);
-
-                if (Array.isArray(filters.baseModel)) {
-                    filters.baseModel.forEach((m) => m && params.append('base_model', m));
-                }
-
-                if (filters.tags && typeof filters.tags === 'object') {
-                    Object.entries(filters.tags).forEach(([tag, state]) => {
-                        if (state === 'include') {
-                            params.append('tag_include', tag);
-                        } else if (state === 'exclude') {
-                            params.append('tag_exclude', tag);
-                        }
-                    });
-                }
-
-                if (filters.autoTags && typeof filters.autoTags === 'object') {
-                    Object.entries(filters.autoTags).forEach(([tag, state]) => {
-                        if (state === 'include') {
-                            params.append('auto_tag_include', tag);
-                        } else if (state === 'exclude') {
-                            params.append('auto_tag_exclude', tag);
-                        }
-                    });
-                }
-
-                if (Array.isArray(filters.modelTypes)) {
-                    filters.modelTypes.forEach((t) => t && params.append('model_type', t));
-                }
-
-                if (filters.tagLogic) {
-                    params.append('tag_logic', filters.tagLogic);
-                }
-
-                if (filters.license) {
-                    if (filters.license.noCredit === 'include') {
-                        params.append('credit_required', 'false');
-                    } else if (filters.license.noCredit === 'exclude') {
-                        params.append('credit_required', 'true');
-                    }
-                    if (filters.license.allowSelling === 'include') {
-                        params.append('allow_selling_generated_content', 'true');
-                    } else if (filters.license.allowSelling === 'exclude') {
-                        params.append('allow_selling_generated_content', 'false');
-                    }
-                }
-            }
-
-            // Always send recursive in filter mode — its presence also signals
-            // the backend to run the filter pipeline (e.g. show_only_sfw) even
-            // when no concrete filter is set, matching the list endpoint.
-            params.append('recursive', String(recursive));
-
-            return params.toString();
+            return getNodeLoraNameDisplayPreference() === 'model_name';
         } catch (error) {
-            console.warn('[Lora Manager] Failed to read active filters for autocomplete:', error);
+            return false;
+        }
+    }
+
+    /**
+     * Extra query parameters for title-aware searches (null keeps the legacy
+     * request untouched).
+     */
+    _getLoraTitleQuery() {
+        return this._shouldUseLoraTitles()
+            ? 'match_model_name=true&include_model_name=true'
+            : null;
+    }
+
+    /**
+     * Snapshot of the LoRAs already on the node, mapping each normalized name
+     * to whether it is currently enabled. Prefers the LoRA list when the node
+     * has one (the list is authoritative there); text-only nodes fall back to
+     * the tags in the textarea, which are always active.
+     */
+    _collectAddedLoraStates() {
+        if (this.modelType !== 'loras') {
             return null;
         }
+        const node = this.options.node;
+        if (!node) {
+            return null;
+        }
+
+        const lorasWidget = node.lorasWidget;
+        if (lorasWidget && Array.isArray(lorasWidget.value)) {
+            return buildAddedLoraStateMap(lorasWidget.value);
+        }
+
+        return buildAddedLoraStateMap(
+            parseLoraCodeTags(this.inputElement?.value || '').map((tag) => ({
+                name: tag.name,
+            })),
+        );
+    }
+
+    /** Library title for a result path, or '' when it is unknown. */
+    _getLoraTitle(relativePath) {
+        return this.itemModelNames.get(relativePath) || '';
+    }
+
+    /**
+     * Whether the current results include this path on the node.
+     * Returns "active", "inactive", or null. Legacy workflows store entries
+     * without their folder, so the bare name is accepted as a fallback.
+     */
+    _getAddedLoraState(relativePath) {
+        return resolveAddedLoraState(this.addedLoraStatesForRender, relativePath);
+    }
+
+    /**
+     * Turn an already-listed LoRA on in place. Returns false when the node has
+     * no LoRA list to update (text-only node); the tag is already in the text
+     * there, so the selection is still handled.
+     */
+    _enableListedLora(relativePath) {
+        const lorasWidget = this.options.node?.lorasWidget;
+        if (!lorasWidget || !Array.isArray(lorasWidget.value)) {
+            return false;
+        }
+        const { loras, changed } = applyLoraSelection(lorasWidget.value, {
+            name: relativePath,
+        });
+        if (changed) {
+            lorasWidget.value = loras;
+            // The callback is what propagates the active set to trigger words,
+            // downstream loaders and the textarea syntax.
+            lorasWidget.callback?.(loras);
+            // Pure visual confirmation that the row was switched on. Selection
+            // state is deliberately left alone: the user keeps whatever row
+            // they were inspecting.
+            lorasWidget.flashLoraEntry?.(relativePath, 'enabled');
+        }
+        return true;
+    }
+
+    /**
+     * Remove the fragment being typed from the textarea. Selecting an entry
+     * that is already on the node has nothing to insert, but the search term
+     * that triggered the dropdown must not be left behind as prompt text.
+     */
+    _clearActiveSearchTerm() {
+        const currentValue = this.inputElement.value;
+        const activeRange = this.getActiveSearchRange(currentValue);
+        const start = activeRange.trimmedStart;
+        const end = activeRange.end;
+        if (end <= start) {
+            return;
+        }
+        const newValue = currentValue.slice(0, start) + currentValue.slice(end);
+        this.inputElement.value = newValue;
+        this.inputElement.setSelectionRange(start, start);
+        this.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
     }
 
     async search(term = '', endpoint = null) {
@@ -1404,6 +1591,7 @@ class AutoComplete {
             // when switching from command mode to regular tag search
             this.items = [];
             this.wildcardMeta = null;
+            this.wildcardValueCounts = new Map();
 
             if (!endpoint) {
                 endpoint = `/lm/${this.modelType}/relative-paths`;
@@ -1412,14 +1600,15 @@ class AutoComplete {
             // Active-filter query params for loras (null when setting off or
             // model type is not loras, so appending is safe for all types)
             const activeFiltersQuery = this._getActiveLoraFilters();
+            // Title matching + titles are opt-in and follow the node label
+            // setting, so the default filename mode sends the legacy request.
+            const titleQuery = this._getLoraTitleQuery();
+            this.itemModelNames = new Map();
 
             // Generate multiple query variations for better matching, but avoid
             // sending duplicate-equivalent requests that normalize to the same
             // backend search term.
-            const queriesToExecute =
-                this.searchType === 'wildcards' && term.length === 0
-                    ? ['']
-                    : this._getQueriesToExecute(term);
+            const queriesToExecute = this._getQueriesToExecute(term);
 
             if (queriesToExecute.length === 0) {
                 this.items = [];
@@ -1432,14 +1621,34 @@ class AutoComplete {
                 const url = endpoint.includes('?')
                     ? `${endpoint}&search=${encodeURIComponent(query)}&limit=${this.options.maxItems}`
                     : `${endpoint}?search=${encodeURIComponent(query)}&limit=${this.options.maxItems}`;
-                const finalUrl = activeFiltersQuery ? `${url}&${activeFiltersQuery}` : url;
+                const baseUrl = activeFiltersQuery ? `${url}&${activeFiltersQuery}` : url;
+                const finalUrl = titleQuery ? `${baseUrl}&${titleQuery}` : baseUrl;
 
                 try {
                     const response = await api.fetchApi(finalUrl);
                     const data = await response.json();
+                    const names = new Map();
+                    if (Array.isArray(data.items)) {
+                        for (const entry of data.items) {
+                            if (entry && typeof entry === 'object' && entry.relative_path) {
+                                names.set(entry.relative_path, entry.model_name || '');
+                            }
+                        }
+                    }
+                    const valueCounts = new Map();
+                    if (Array.isArray(data.entries)) {
+                        for (const entry of data.entries) {
+                            const count = Number(entry?.values_count);
+                            if (typeof entry?.key === 'string' && Number.isFinite(count) && count >= 0) {
+                                valueCounts.set(entry.key, count);
+                            }
+                        }
+                    }
                     return {
                         items: data.success ? (data.relative_paths || data.words || []) : [],
                         meta: data?.meta || null,
+                        names,
+                        valueCounts,
                     };
                 } catch (error) {
                     console.warn(`Search query failed for "${query}":`, error);
@@ -1460,13 +1669,26 @@ class AutoComplete {
             }
 
             // Merge and deduplicate results while preserving order from backend
-            // Backend returns results sorted by relevance, so we maintain that order
+            // Backend returns results grouped by folder and sorted by relevance
+            // within each group, so we maintain that order
             const seen = new Set();
             const mergedItems = [];
 
             for (const result of resultsArrays) {
                 if (!this.wildcardMeta && result?.meta) {
                     this.wildcardMeta = result.meta;
+                }
+
+                if (result?.names instanceof Map) {
+                    for (const [relativePath, modelName] of result.names) {
+                        this.itemModelNames.set(relativePath, modelName);
+                    }
+                }
+
+                if (result?.valueCounts instanceof Map) {
+                    for (const [key, count] of result.valueCounts) {
+                        this.wildcardValueCounts.set(key, count);
+                    }
                 }
 
                 const resultArray = result?.items || [];
@@ -1483,6 +1705,11 @@ class AutoComplete {
             }
 
             if (this.searchType === 'wildcards' && mergedItems.length === 0) {
+                if (!term.trim()) {
+                    this.items = [];
+                    this.hide();
+                    return;
+                }
                 const meta = this.wildcardMeta || {};
                 this.items = meta.has_wildcards
                     ? [createWildcardNoMatchesItem(term, meta)]
@@ -1653,9 +1880,6 @@ class AutoComplete {
             itemEl.style.cssText = `
                 padding: 8px 12px;
                 cursor: pointer;
-                color: rgba(226, 232, 240, 0.8);
-                border-bottom: 1px solid rgba(226, 232, 240, 0.1);
-                transition: all 0.2s ease;
                 white-space: nowrap;
                 overflow: hidden;
                 text-overflow: ellipsis;
@@ -1707,10 +1931,147 @@ class AutoComplete {
                 this.selectItem(0);
             }
         }
-        
+
+        // State hint below the command list (e.g. how to toggle autocomplete)
+        this._renderCommandListFooter();
+
         // Update virtual scroll height for virtual scrolling mode
         if (this.contentContainer) {
             this.updateVirtualScrollHeight();
+        }
+    }
+
+    /**
+     * Render a state hint below the slash command list so the toggle commands
+     * explain themselves. Prompt nodes advertise /autocomplete, loras nodes
+     * advertise /activefilters.
+     */
+    _renderCommandListFooter() {
+        this._removeCommandListFooter();
+
+        let text = null;
+        if (this.modelType === 'prompt') {
+            const enabled = getPromptTagAutocompletePreference();
+            text = enabled
+                ? 'Tag autocomplete is ON — /noautocomplete to disable'
+                : 'Tag autocomplete is OFF — /autocomplete to enable';
+        } else if (this.modelType === 'loras') {
+            const enabled = getLoraActiveFiltersAutocompletePreference();
+            text = enabled
+                ? 'Active Filters Search: ON — /noactivefilters to disable'
+                : 'Active Filters Search: OFF — /activefilters to enable';
+        } else {
+            return;
+        }
+
+        const footer = document.createElement('div');
+        footer.className = 'lm-autocomplete-command-footer';
+        footer.textContent = text;
+        footer.style.cssText = `
+            padding: 6px 12px;
+            font-size: 11px;
+            white-space: nowrap;
+        `;
+        // Keep focus in the textarea when the hint is clicked
+        footer.addEventListener('mousedown', (e) => e.preventDefault());
+
+        this.dropdown.appendChild(footer);
+        this.commandListFooter = footer;
+    }
+
+    _removeCommandListFooter() {
+        if (this.commandListFooter) {
+            this.commandListFooter.remove();
+            this.commandListFooter = null;
+        }
+    }
+
+    /**
+     * Show a one-time, dismissible hint inside the dropdown surfacing the
+     * toggle commands: prompt nodes advertise /noautocomplete, loras nodes
+     * advertise /activefilters. Dismissal is persisted in localStorage.
+     */
+    _maybeShowFirstRunHint() {
+        if (this.firstRunHint) {
+            return;
+        }
+
+        let hintText = null;
+        let storageKey = null;
+
+        if (this.modelType === 'prompt') {
+            // Only hint during plain tag searches, not command/embedding modes
+            if (this.showingCommands
+                || this.searchType !== 'custom_words'
+                || this.activeCommand) {
+                return;
+            }
+            hintText = 'Tip: type /noautocomplete to turn off these suggestions';
+            storageKey = FIRST_RUN_HINT_DISMISSED_KEY;
+        } else if (this.modelType === 'loras') {
+            // Only advertise active-filters search while it is disabled
+            if (this.showingCommands || this.activeCommand) {
+                return;
+            }
+            if (getLoraActiveFiltersAutocompletePreference()) {
+                return;
+            }
+            hintText = 'Tip: type /activefilters to search within the LoRA Manager page filters';
+            storageKey = ACTIVE_FILTERS_HINT_DISMISSED_KEY;
+        } else {
+            return;
+        }
+
+        let dismissed = false;
+        try {
+            dismissed = localStorage.getItem(storageKey) === '1';
+        } catch (e) {
+            // localStorage unavailable - fall through and show the hint
+        }
+        if (dismissed) {
+            return;
+        }
+
+        const hint = document.createElement('div');
+        hint.className = 'lm-autocomplete-first-run-hint';
+        hint.style.cssText = `
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 6px 12px;
+            font-size: 11px;
+        `;
+
+        const text = document.createElement('span');
+        text.textContent = hintText;
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.textContent = '×';
+        closeBtn.title = 'Dismiss';
+        closeBtn.className = 'lm-autocomplete-first-run-hint__dismiss';
+        closeBtn.addEventListener('click', () => {
+            try {
+                localStorage.setItem(storageKey, '1');
+            } catch (e) {
+            }
+            this._removeFirstRunHint();
+        });
+
+        hint.appendChild(text);
+        hint.appendChild(closeBtn);
+        // Keep focus in the textarea when interacting with the hint
+        hint.addEventListener('mousedown', (e) => e.preventDefault());
+
+        this.dropdown.insertBefore(hint, this.dropdown.firstChild);
+        this.firstRunHint = hint;
+    }
+
+    _removeFirstRunHint() {
+        if (this.firstRunHint) {
+            this.firstRunHint.remove();
+            this.firstRunHint = null;
         }
     }
 
@@ -1744,6 +2105,11 @@ class AutoComplete {
     render() {
         this.selectedIndex = -1;
         this.hasManualSelection = false;
+        // Refresh the "already added" set once per render instead of per row.
+        this.addedLoraStatesForRender = this._collectAddedLoraStates();
+
+        // Command-list state hints do not belong to regular search results
+        this._removeCommandListFooter();
 
         // Reset virtual scroll state
         this.virtualScrollOffset = 0;
@@ -1811,10 +2177,6 @@ class AutoComplete {
             const aliasSpan = document.createElement('span');
             aliasSpan.className = 'lm-matched-alias';
             aliasSpan.innerHTML = '← ' + this.highlightMatch(itemData.matched_alias, searchTerm);
-            aliasSpan.style.cssText = `
-                font-size: 11px;
-                color: rgba(226, 232, 240, 0.5);
-            `;
             nameSpan.appendChild(aliasSpan);
         } else {
             nameSpan.innerHTML = this.highlightMatch(itemData.tag_name, searchTerm);
@@ -1841,11 +2203,7 @@ class AutoComplete {
         if (itemData.post_count > 0) {
             const countSpan = document.createElement('span');
             countSpan.className = 'lm-autocomplete-count';
-            countSpan.textContent = formatPostCount(itemData.post_count);
-            countSpan.style.cssText = `
-                font-size: 11px;
-                color: rgba(226, 232, 240, 0.5);
-            `;
+            countSpan.textContent = formatCompactCount(itemData.post_count);
             metaSpan.appendChild(countSpan);
         }
 
@@ -1853,16 +2211,8 @@ class AutoComplete {
         const categoryInfo = CATEGORY_INFO[itemData.category];
         if (categoryInfo) {
             const badgeSpan = document.createElement('span');
-            badgeSpan.className = 'lm-autocomplete-category';
+            badgeSpan.className = `lm-autocomplete-category lm-autocomplete-category--${categoryInfo.slug}`;
             badgeSpan.textContent = categoryInfo.label;
-            badgeSpan.style.cssText = `
-                font-size: 10px;
-                padding: 2px 6px;
-                border-radius: 10px;
-                background: ${categoryInfo.bg};
-                color: ${categoryInfo.text};
-                white-space: nowrap;
-            `;
             metaSpan.appendChild(badgeSpan);
         }
 
@@ -1870,13 +2220,37 @@ class AutoComplete {
         itemEl.appendChild(metaSpan);
     }
 
+    _renderWildcardItem(itemEl, key, valuesCount, searchTerm) {
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'lm-autocomplete-name';
+        nameSpan.innerHTML = this.highlightMatch(this._escapeHtml(key), searchTerm);
+        nameSpan.style.cssText = `
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        `;
+        itemEl.appendChild(nameSpan);
+
+        if (!Number.isFinite(valuesCount)) {
+            return;
+        }
+        const metaSpan = document.createElement('span');
+        metaSpan.className = 'lm-autocomplete-meta';
+        const countSpan = document.createElement('span');
+        countSpan.className = 'lm-autocomplete-count';
+        countSpan.textContent = formatCompactCount(valuesCount);
+        const exactLabel = `${valuesCount.toLocaleString()} ${valuesCount === 1 ? 'value' : 'values'}`;
+        countSpan.title = exactLabel;
+        countSpan.setAttribute('aria-label', exactLabel);
+        metaSpan.appendChild(countSpan);
+        itemEl.appendChild(metaSpan);
+    }
+
     _renderInformationalItem(itemEl, itemData) {
         itemEl.classList.add('comfy-autocomplete-info-item');
         itemEl.style.cssText = `
             padding: 12px;
-            color: rgba(226, 232, 240, 0.88);
-            border-bottom: none;
-            cursor: default;
             display: block;
             white-space: normal;
             height: auto;
@@ -1885,109 +2259,157 @@ class AutoComplete {
         const title = document.createElement('div');
         title.className = 'lm-autocomplete-info-title';
         title.textContent = itemData.title || 'Wildcards';
-        title.style.cssText = `
-            font-size: 13px;
-            font-weight: 600;
-            margin-bottom: 6px;
-        `;
         itemEl.appendChild(title);
 
         const description = document.createElement('div');
         description.className = 'lm-autocomplete-info-description';
         description.textContent = itemData.description || '';
-        description.style.cssText = `
-            font-size: 12px;
-            line-height: 1.45;
-            color: rgba(226, 232, 240, 0.72);
-        `;
         itemEl.appendChild(description);
 
+        const shortcut = getCommandShortcutLabel(COMMAND_IDS.quickWildcardPicker);
+        const shortcutSuffix = shortcut ? ` (${shortcut})` : '';
+        const actions = document.createElement('div');
+        actions.className = 'lm-autocomplete-info-actions';
+
         if (itemData.type === 'wildcard_no_matches') {
+            actions.appendChild(this._createInfoAction(
+                'browse-wildcards',
+                `Browse Wildcards${shortcutSuffix}`,
+                () => {
+                    this.hide();
+                    openWildcardQuickPanel();
+                },
+                true,
+            ));
+            itemEl.appendChild(actions);
             return;
         }
 
-        const pathBlock = document.createElement('div');
-        pathBlock.style.cssText = `
-            margin-top: 10px;
-            padding: 8px 10px;
-            border-radius: 6px;
-            background: rgba(15, 23, 42, 0.6);
-            font-size: 11px;
-            line-height: 1.5;
-        `;
-        pathBlock.innerHTML = [
-            '<div style="font-weight: 600; margin-bottom: 4px;">Wildcards folder</div>',
-            `<code style="word-break: break-all; color: #dbeafe;">${itemData.wildcardsDir || '(unavailable)'}</code>`,
-            `<div style="margin-top: 6px; color: rgba(226, 232, 240, 0.68);">Supported formats: ${(itemData.supportedFormats || []).join(', ')}</div>`,
-        ].join('');
-        itemEl.appendChild(pathBlock);
-
-        const examples = document.createElement('div');
-        examples.style.cssText = `
-            margin-top: 10px;
-            font-size: 11px;
-            line-height: 1.55;
-            color: rgba(226, 232, 240, 0.72);
-        `;
-        examples.innerHTML = [
-            '<div style="font-weight: 600; color: rgba(226, 232, 240, 0.88); margin-bottom: 4px;">Examples</div>',
-            '<div><code>animals/cat.txt</code> -> use <code>__animals/cat__</code></div>',
-            '<div><code>colors.yaml</code> with <code>palette: { warm: [red, orange] }</code> -> use <code>__palette/warm__</code></div>',
-            '<div style="margin-top: 6px;">Text files use one option per line. YAML/JSON use nested keys ending in string arrays.</div>',
-        ].join('');
-        itemEl.appendChild(examples);
-
-        const actions = document.createElement('div');
-        actions.style.cssText = `
-            display: flex;
-            gap: 8px;
-            margin-top: 12px;
-            flex-wrap: wrap;
-        `;
-
-        const openButton = document.createElement('button');
-        openButton.type = 'button';
-        openButton.dataset.action = 'open-wildcards-folder';
-        openButton.textContent = 'Open wildcards folder';
-        openButton.style.cssText = `
-            border: 1px solid rgba(96, 165, 250, 0.45);
-            background: rgba(37, 99, 235, 0.18);
-            color: #dbeafe;
-            border-radius: 6px;
-            padding: 6px 10px;
-            font-size: 11px;
-            cursor: pointer;
-        `;
-        openButton.addEventListener('click', async (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            await this._openWildcardsFolder();
-        });
-        actions.appendChild(openButton);
-
-        const copyButton = document.createElement('button');
-        copyButton.type = 'button';
-        copyButton.dataset.action = 'copy-wildcards-path';
-        copyButton.textContent = 'Copy path';
-        copyButton.style.cssText = `
-            border: 1px solid rgba(226, 232, 240, 0.2);
-            background: rgba(148, 163, 184, 0.12);
-            color: rgba(226, 232, 240, 0.88);
-            border-radius: 6px;
-            padding: 6px 10px;
-            font-size: 11px;
-            cursor: pointer;
-        `;
-        copyButton.addEventListener('click', async (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            await this._copyWildcardPath(itemData.wildcardsDir || '');
-        });
-        actions.appendChild(copyButton);
-
+        if (itemData.primaryAction === 'open-quick-panel') {
+            actions.appendChild(this._createInfoAction(
+                'browse-activate-wildcards',
+                `Browse & Activate${shortcutSuffix}`,
+                () => {
+                    this.hide();
+                    openWildcardQuickPanel();
+                },
+                true,
+            ));
+            actions.appendChild(this._createInfoAction(
+                'open-wildcards-manager',
+                'Open Manager',
+                () => {
+                    this.hide();
+                    openWildcardManager();
+                },
+            ));
+        } else {
+            actions.appendChild(this._createInfoAction(
+                'open-wildcards-manager',
+                'Open Wildcards Manager',
+                () => {
+                    this.hide();
+                    openWildcardManager();
+                },
+                true,
+            ));
+        }
         itemEl.appendChild(actions);
+
+        if (itemData.showGlobalNote) {
+            const globalNote = document.createElement('div');
+            globalNote.className = 'lm-autocomplete-info-note';
+            globalNote.textContent = 'Activation applies globally to all workflows.';
+            itemEl.appendChild(globalNote);
+        }
+
+        const usage = document.createElement('div');
+        usage.className = 'lm-autocomplete-info-usage';
+        usage.append('Then type ');
+        const command = document.createElement('code');
+        command.textContent = '/wildcard';
+        usage.appendChild(command);
+        usage.append(' to search and insert keys like ');
+        const example = document.createElement('code');
+        example.textContent = '__animals/cat__';
+        usage.appendChild(example);
+        usage.append('.');
+        itemEl.appendChild(usage);
+
+        const manualToggle = document.createElement('button');
+        manualToggle.type = 'button';
+        manualToggle.dataset.action = 'toggle-manual-wildcards';
+        manualToggle.className = 'lm-autocomplete-manual-toggle';
+        manualToggle.textContent = 'Use manual files instead';
+        manualToggle.setAttribute('aria-expanded', 'false');
+
+        const manualDetails = document.createElement('div');
+        manualDetails.className = 'lm-autocomplete-manual-details';
+        manualDetails.hidden = true;
+        manualToggle.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const expanded = manualDetails.hidden;
+            manualDetails.hidden = !expanded;
+            manualToggle.setAttribute('aria-expanded', String(expanded));
+            manualToggle.classList.toggle('is-expanded', expanded);
+        });
+
+        const pathBlock = document.createElement('div');
+        pathBlock.className = 'lm-autocomplete-info-path';
+        const pathTitle = document.createElement('strong');
+        pathTitle.textContent = 'Manual wildcards';
+        const path = document.createElement('code');
+        path.textContent = itemData.wildcardsDir || '(unavailable)';
+        path.title = itemData.wildcardsDir || '';
+        const formats = document.createElement('div');
+        formats.className = 'lm-autocomplete-info-note';
+        formats.textContent = `Supported formats: ${(itemData.supportedFormats || []).join(', ')}`;
+        pathBlock.append(pathTitle, path, formats);
+        manualDetails.appendChild(pathBlock);
+
+        const manualActions = document.createElement('div');
+        manualActions.className = 'lm-autocomplete-info-actions';
+        manualActions.appendChild(this._createInfoAction(
+            'open-wildcards-folder',
+            'Open Folder',
+            () => this._openWildcardsFolder(),
+        ));
+        manualActions.appendChild(this._createInfoAction(
+            'copy-wildcards-path',
+            'Copy Path',
+            () => this._copyWildcardPath(itemData.wildcardsDir || ''),
+        ));
+        manualDetails.appendChild(manualActions);
+
+        const manualHelp = document.createElement('div');
+        manualHelp.className = 'lm-autocomplete-info-note';
+        manualHelp.textContent = 'TXT uses one option per line. YAML/JSON use nested keys. Manual files are available without activation.';
+        manualDetails.appendChild(manualHelp);
+        itemEl.append(manualToggle, manualDetails);
+    }
+
+    _createInfoAction(action, label, onClick, primary = false) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.action = action;
+        button.textContent = label;
+        button.className = `lm-autocomplete-action lm-autocomplete-action--${primary ? 'primary' : 'secondary'}`;
+        button.addEventListener('click', async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            await onClick();
+        });
+        return button;
     }
     
+    _escapeHtml(text) {
+        return String(text ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+    }
+
     highlightMatch(text, searchTerm) {
         const { include } = parseSearchTokens(searchTerm);
         const sanitizedTokens = include
@@ -2001,7 +2423,7 @@ class AutoComplete {
         const regex = new RegExp(`(${sanitizedTokens.join('|')})`, 'gi');
         return text.replace(
             regex,
-            '<span style="background-color: rgba(66, 153, 225, 0.3); color: white; padding: 1px 2px; border-radius: 2px;">$1</span>',
+            '<span class="lm-autocomplete-match">$1</span>',
         );
     }
 
@@ -2148,17 +2570,28 @@ class AutoComplete {
 
             // Active-filter query params for loras (null when setting off)
             const activeFiltersQuery = this._getActiveLoraFilters();
+            // Keep pagination consistent with the initial search: if titles
+            // were requested there, later pages must carry them too.
+            const titleQuery = this._getLoraTitleQuery();
 
             // Execute all queries in parallel with offset
             const searchPromises = queriesToExecute.map(async (query) => {
                 const url = endpoint.includes('?')
                     ? `${endpoint}&search=${encodeURIComponent(query)}&limit=${this.options.pageSize}&offset=${offset}`
                     : `${endpoint}?search=${encodeURIComponent(query)}&limit=${this.options.pageSize}&offset=${offset}`;
-                const finalUrl = activeFiltersQuery ? `${url}&${activeFiltersQuery}` : url;
+                const baseUrl = activeFiltersQuery ? `${url}&${activeFiltersQuery}` : url;
+                const finalUrl = titleQuery ? `${baseUrl}&${titleQuery}` : baseUrl;
 
                 try {
                     const response = await api.fetchApi(finalUrl);
                     const data = await response.json();
+                    if (Array.isArray(data.items)) {
+                        for (const entry of data.items) {
+                            if (entry && typeof entry === 'object' && entry.relative_path) {
+                                this.itemModelNames.set(entry.relative_path, entry.model_name || '');
+                            }
+                        }
+                    }
                     return data.success ? (data.relative_paths || data.words || []) : [];
                 } catch (error) {
                     console.warn(`Search query failed for "${query}":`, error);
@@ -2233,7 +2666,6 @@ class AutoComplete {
             loadingEl.style.cssText = `
                 padding: 12px;
                 text-align: center;
-                color: rgba(226, 232, 240, 0.5);
                 font-size: 12px;
             `;
             this.contentContainer.appendChild(loadingEl);
@@ -2283,6 +2715,9 @@ class AutoComplete {
      */
     updateVisibleItems() {
         if (!this.scrollContainer || !this.contentContainer) return;
+        // Scrolling re-renders rows without going through render(), so refresh
+        // the snapshot here too (cheap: one pass over the node's LoRA list).
+        this.addedLoraStatesForRender = this._collectAddedLoraStates();
 
         if (this._containsInformationalItems()) {
             this.contentContainer.innerHTML = '';
@@ -2338,7 +2773,6 @@ class AutoComplete {
             const selectedEl = this.contentContainer.querySelector(`.comfy-autocomplete-item[data-index="${this.selectedIndex}"]`);
             if (selectedEl) {
                 selectedEl.classList.add('comfy-autocomplete-item-selected');
-                selectedEl.style.backgroundColor = 'rgba(66, 153, 225, 0.2)';
             }
         }
     }
@@ -2354,9 +2788,6 @@ class AutoComplete {
             height: ${this.options.itemHeight}px;
             padding: 8px 12px;
             cursor: pointer;
-            color: rgba(226, 232, 240, 0.8);
-            border-bottom: 1px solid rgba(226, 232, 240, 0.1);
-            transition: all 0.2s ease;
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
@@ -2388,14 +2819,31 @@ class AutoComplete {
             item.appendChild(cmdSpan);
             item.appendChild(labelSpan);
             item.style.gap = '12px';
+        } else if (this.searchType === 'wildcards' && typeof itemData === 'string') {
+            this._renderWildcardItem(
+                item,
+                itemData,
+                this.wildcardValueCounts.get(itemData),
+                this.currentSearchTerm,
+            );
         } else if (isEnriched) {
             this._renderEnrichedItem(item, itemData, this.currentSearchTerm);
         } else {
-            const nameSpan = document.createElement('span');
-            nameSpan.className = 'lm-autocomplete-name';
             // Use display text without extension for cleaner UI
             const displayTextWithoutExt = this._getDisplayText(itemData);
-            nameSpan.innerHTML = this.highlightMatch(displayTextWithoutExt, this.currentSearchTerm);
+            const title = this._getLoraTitle(itemData);
+            const useTitle = this._shouldUseLoraTitles() && Boolean(title);
+            const primaryText = useTitle ? title : displayTextWithoutExt;
+            const secondaryText = useTitle
+                ? displayTextWithoutExt
+                : (this.modelType === 'loras' ? title : '');
+
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'lm-autocomplete-name';
+            nameSpan.innerHTML = this.highlightMatch(
+                this._escapeHtml(primaryText),
+                this.currentSearchTerm,
+            );
             nameSpan.style.cssText = `
                 flex: 1;
                 min-width: 0;
@@ -2403,6 +2851,33 @@ class AutoComplete {
                 text-overflow: ellipsis;
             `;
             item.appendChild(nameSpan);
+
+            // Show the other name (path when the title is shown, title when
+            // the path is) so a row never hides which file it refers to.
+            if (secondaryText && secondaryText !== primaryText) {
+                const subtitle = document.createElement('span');
+                subtitle.className = 'lm-autocomplete-subtitle';
+                subtitle.textContent = secondaryText;
+                subtitle.style.cssText = `
+                    flex: 0 1 45%;
+                    min-width: 0;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                    white-space: nowrap;
+                    color: var(--lm-fg-subtle, #9aa0a6);
+                    font-size: 11px;
+                    text-align: right;
+                `;
+                item.appendChild(subtitle);
+            }
+
+            // "Already added" cue: the node's own list decides, so a LoRA that
+            // is only present in the textarea is still reported as added. The
+            // two states differ because selecting a disabled entry turns it on.
+            const addedState = this._getAddedLoraState(itemData);
+            if (addedState) {
+                item.appendChild(createAddedLoraCue(addedState));
+            }
         }
 
         // Prevent textarea from losing focus when clicking dropdown items.
@@ -2447,6 +2922,7 @@ class AutoComplete {
             return;
         }
 
+        this._maybeShowFirstRunHint();
         // For virtual scrolling, render items first so positionAtCursor can measure width correctly
         if (this.options.enableVirtualScroll && this.contentContainer) {
             this.dropdown.style.display = 'block';
@@ -2515,11 +2991,16 @@ class AutoComplete {
         this.selectedIndex = -1;
         this.hasManualSelection = false;
         this.showingCommands = false;
+
+        // Remove discoverability hints attached to the dropdown
+        this._removeCommandListFooter();
+        this._removeFirstRunHint();
         
         // Clear items to prevent stale data from being displayed
         // when autocomplete is shown again
         this.items = [];
         this.wildcardMeta = null;
+        this.wildcardValueCounts = new Map();
         
         // Clear content container to prevent stale items from showing
         if (this.contentContainer) {
@@ -2549,7 +3030,6 @@ class AutoComplete {
         const items = this.dropdown.querySelectorAll('.comfy-autocomplete-item');
         items.forEach(item => {
             item.classList.remove('comfy-autocomplete-item-selected');
-            item.style.backgroundColor = '';
         });
     }
     
@@ -2561,7 +3041,6 @@ class AutoComplete {
         const prevSelected = container.querySelector('.comfy-autocomplete-item-selected');
         if (prevSelected) {
             prevSelected.classList.remove('comfy-autocomplete-item-selected');
-            prevSelected.style.backgroundColor = '';
         }
 
         // Add new selection
@@ -2602,7 +3081,6 @@ class AutoComplete {
                 const item = container.children[index];
                 if (item) {
                     item.classList.add('comfy-autocomplete-item-selected');
-                    item.style.backgroundColor = 'rgba(66, 153, 225, 0.2)';
 
                     // Scroll into view if needed
                     item.scrollIntoView({ block: 'nearest' });
@@ -2632,7 +3110,6 @@ class AutoComplete {
 
         if (selectedEl) {
             selectedEl.classList.add('comfy-autocomplete-item-selected');
-            selectedEl.style.backgroundColor = 'rgba(66, 153, 225, 0.2)';
 
             // Show preview for selected item
             if (this.options.showPreview && !this._isSelectableInfoItem(this.items[index])) {
@@ -2733,6 +3210,16 @@ class AutoComplete {
     }
     
     async insertSelection(relativePath) {
+        // A LoRA that is already on the node needs no tag: turn it on when it
+        // is disabled, otherwise leave it alone, and drop the typed query.
+        if (this.modelType === 'loras' && this._getAddedLoraState(relativePath)) {
+            this._enableListedLora(relativePath);
+            this._clearActiveSearchTerm();
+            this.hide();
+            this.inputElement.focus();
+            return;
+        }
+
         const insertText = await this.getInsertText(relativePath);
         if (!insertText) {
             this.hide();
@@ -2801,6 +3288,13 @@ class AutoComplete {
         const event = new Event('input', { bubbles: true });
         this.inputElement.dispatchEvent(event);
 
+        // The node's own text callback appends the LoRA to its list
+        // synchronously (through mergeLoras), so confirm the new row where it
+        // landed instead of leaving the change silent. Visual only.
+        if (this.modelType === 'loras') {
+            this.options.node?.lorasWidget?.flashLoraEntry?.(relativePath, 'added');
+        }
+
         this.hide();
 
         // Focus back to input and position cursor
@@ -2854,20 +3348,12 @@ class AutoComplete {
         const { settingId, value } = command;
 
         try {
-            // Use ComfyUI's setting API to update global setting
-            const settingManager = app?.extensionManager?.setting;
-            if (settingManager && typeof settingManager.set === 'function') {
-                await settingManager.set(settingId, value);
+            const success = await setLoraManagerSettingValue(settingId, value);
+            if (success) {
                 this._showToggleFeedback(command, value);
                 this._clearCurrentToken();
             } else {
-                // Fallback: use legacy settings API
-                const setting = app.ui.settings.settingsById?.[settingId];
-                if (setting) {
-                    app.ui.settings.setSettingValue(settingId, value);
-                    this._showToggleFeedback(command, value);
-                    this._clearCurrentToken();
-                }
+                throw new Error('settings API unavailable');
             }
         } catch (error) {
             console.error('[Lora Manager] Failed to toggle setting:', error);
@@ -2893,14 +3379,14 @@ class AutoComplete {
             summary: command.feedbackSummary || (enabled ? 'Autocomplete Enabled' : 'Autocomplete Disabled'),
             detail: command.feedbackDetail || (enabled
                 ? 'Tag autocomplete is now ON. Type to see suggestions.'
-                : 'Tag autocomplete is now OFF. Use /ac to re-enable.'),
+                : 'Tag autocomplete is now OFF. Use /autocomplete or the node right-click menu to re-enable.'),
             life: 3000
         });
     }
 
     /**
      * Clear the current command token from input
-     * Preserves leading spaces after delimiters (e.g., "1girl, /ac" -> "1girl, ")
+     * Preserves leading spaces after delimiters (e.g., "1girl, /emb" -> "1girl, ")
      */
     _clearCurrentToken() {
         const currentValue = this.inputElement.value;
@@ -2909,7 +3395,7 @@ class AutoComplete {
         const lastSegment = activeRange.rawText;
         
         // Find the command start position, preserving leading spaces
-        // lastSegment includes leading spaces (e.g., " /ac"), find where command actually starts
+        // lastSegment includes leading spaces (e.g., " /emb"), find where command actually starts
         const commandMatch = lastSegment.match(/^(\s*)(\/\w+)/);
         if (commandMatch) {
             // commandMatch[1] is leading spaces, commandMatch[2] is the command

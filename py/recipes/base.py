@@ -42,6 +42,102 @@ class RecipeMetadataParser(ABC):
         pass
     
     @staticmethod
+    def populate_lora_from_local(lora_entry: Dict[str, Any], local_lora: Dict[str, Any], base_model_counts=None) -> Dict[str, Any]:
+        """Populate a recipe LoRA entry from the local scanner cache."""
+        local_path = local_lora.get('file_path') or ''
+        file_name = local_lora.get('file_name') or os.path.splitext(os.path.basename(local_path))[0]
+        base_model = local_lora.get('base_model') or ''
+
+        lora_entry['name'] = local_lora.get('model_name') or file_name or lora_entry.get('name', '')
+        lora_entry['file_name'] = file_name
+        lora_entry['hash'] = (local_lora.get('sha256') or lora_entry.get('hash') or '').lower()
+        lora_entry['localPath'] = local_path or None
+        lora_entry['size'] = local_lora.get('size', 0) or 0
+        lora_entry['baseModel'] = base_model
+        lora_entry['existsLocally'] = True
+        lora_entry['isDeleted'] = False
+
+        preview_url = local_lora.get('preview_url')
+        if preview_url:
+            lora_entry['thumbnailUrl'] = config.get_preview_static_url(preview_url)
+
+        civitai_info = local_lora.get('civitai') or {}
+        if isinstance(civitai_info, dict):
+            if civitai_info.get('id') is not None:
+                lora_entry['id'] = civitai_info['id']
+            if civitai_info.get('modelId') is not None:
+                lora_entry['modelId'] = civitai_info['modelId']
+            if civitai_info.get('name'):
+                lora_entry['version'] = civitai_info['name']
+
+        if base_model_counts is not None and base_model:
+            base_model_counts[base_model] = base_model_counts.get(base_model, 0) + 1
+
+        return lora_entry
+
+    @staticmethod
+    def populate_checkpoint_from_local(checkpoint: Dict[str, Any], local_checkpoint: Dict[str, Any]) -> Dict[str, Any]:
+        """Populate a recipe checkpoint entry from the local scanner cache."""
+        local_path = local_checkpoint.get('file_path') or ''
+        file_name = local_checkpoint.get('file_name') or os.path.splitext(os.path.basename(local_path))[0]
+
+        # Keep a display name already carried by the metadata (recipe JSON or
+        # the checkpoint's own name) when the local entry has no model name.
+        checkpoint['name'] = (
+            local_checkpoint.get('model_name')
+            or checkpoint.get('name')
+            or file_name
+        )
+        checkpoint['file_name'] = file_name
+        checkpoint['hash'] = (local_checkpoint.get('sha256') or checkpoint.get('hash') or '').lower()
+        checkpoint['localPath'] = local_path or None
+        checkpoint['size'] = local_checkpoint.get('size', 0) or 0
+        checkpoint['baseModel'] = local_checkpoint.get('base_model') or ''
+        checkpoint['existsLocally'] = True
+        checkpoint['isDeleted'] = False
+
+        preview_url = local_checkpoint.get('preview_url')
+        if preview_url:
+            checkpoint['thumbnailUrl'] = config.get_preview_static_url(preview_url)
+
+        civitai_info = local_checkpoint.get('civitai') or {}
+        if isinstance(civitai_info, dict):
+            if civitai_info.get('id') is not None:
+                checkpoint['id'] = civitai_info['id']
+            if civitai_info.get('modelId') is not None:
+                checkpoint['modelId'] = civitai_info['modelId']
+            if civitai_info.get('name'):
+                checkpoint['version'] = civitai_info['name']
+
+        return checkpoint
+
+    @staticmethod
+    async def resolve_local_lora_by_version_id(recipe_scanner, model_version_id: Any) -> Optional[Dict[str, Any]]:
+        """Return the cached local LoRA for a CivitAI version id, if any.
+
+        Parsers call this before asking a metadata provider so a LoRA that is
+        already in the library is filled from the local cache instead of
+        triggering a CivitAI request. Scanner doubles used by tests may not
+        implement the lookup; that counts as a miss.
+        """
+
+        lookup = getattr(recipe_scanner, "get_local_lora_by_version_id", None)
+        if lookup is None or model_version_id in (None, "", 0):
+            return None
+
+        return await lookup(model_version_id)
+
+    @staticmethod
+    async def resolve_local_checkpoint_by_version_id(recipe_scanner, model_version_id: Any) -> Optional[Dict[str, Any]]:
+        """Return the cached local checkpoint for a CivitAI version id, if any."""
+
+        lookup = getattr(recipe_scanner, "get_local_checkpoint_by_version_id", None)
+        if lookup is None or model_version_id in (None, "", 0):
+            return None
+
+        return await lookup(model_version_id)
+
+    @staticmethod
     async def populate_lora_from_civitai(lora_entry: Dict[str, Any], civitai_info_tuple: Tuple[Dict[str, Any] | None, str | None] | Dict[str, Any],
                                          recipe_scanner=None, base_model_counts=None, hash_value=None) -> Optional[Dict[str, Any]]:
         """

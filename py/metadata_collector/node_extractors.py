@@ -4,6 +4,7 @@ import re
 
 from .constants import MODELS, PROMPTS, SAMPLING, LORAS, SIZE, IMAGES, IS_SAMPLER, OVERWRITE
 from .overwrite_utils import collect_overwrite_params
+from ..nodes.utils import parse_lora_syntax
 
 
 def _store_checkpoint_metadata(metadata, node_id, model_name):
@@ -39,6 +40,9 @@ class GenericNodeExtractor(NodeMetadataExtractor):
 
     * ``MODEL`` output: common input fields (ckpt_name, unet_name, etc.)
       are checked for a model file name and stored as checkpoint metadata.
+      The output type must be exactly ``MODEL`` so auxiliary model types
+      (``UPSCALE_MODEL``, ``MODEL_PATCH``, ...) are not mistaken for the
+      diffusion model.
     * ``CONDITIONING`` output: common text input fields are checked for
       prompt text, and conditioning inputs are tracked through transforms.
     """
@@ -57,13 +61,35 @@ class GenericNodeExtractor(NodeMetadataExtractor):
     # Input field names that may carry prompt text in encoder-style nodes.
     _TEXT_FIELDS = ("text", "clip_l", "t5xxl", "prompt", "positive", "negative")
 
+    # Output type a diffusion-model loader declares. Matching by substring
+    # instead also accepted UPSCALE_MODEL, MODEL_PATCH, STYLE_MODEL and
+    # LORA_MODEL: "Load Upscale Model" (model_name + .pth/.safetensors) was
+    # recorded as a checkpoint, so when the primary-model trace dead-ended,
+    # find_primary_checkpoint's first-entry fallback put the upscaler's name
+    # into %model% and the "Model:" metadata field.
+    _MODEL_OUTPUT_TYPE = "MODEL"
+
+    @staticmethod
+    def _output_types(return_types):
+        """Normalize RETURN_TYPES to a tuple of strings, tolerating odd values."""
+        if not return_types:
+            return ()
+        if isinstance(return_types, str):
+            return (return_types,)
+        try:
+            return tuple(str(t) for t in return_types)
+        except TypeError:
+            return ()
+
     @staticmethod
     def extract(node_id, inputs, outputs, metadata, return_types=None):
         if return_types is None:
             return
 
+        output_types = GenericNodeExtractor._output_types(return_types)
+
         # — MODEL loader detection (checkpoint / UNET / GGUF) —
-        if "MODEL" in return_types or any("MODEL" in str(t) for t in return_types):
+        if GenericNodeExtractor._MODEL_OUTPUT_TYPE in output_types:
             for field in GenericNodeExtractor._MODEL_NAME_FIELDS:
                 val = inputs.get(field)
                 if val and isinstance(val, str) and val.strip():
@@ -74,7 +100,7 @@ class GenericNodeExtractor(NodeMetadataExtractor):
                     return
 
         # — CONDITIONING encoder / transform detection —
-        if "CONDITIONING" in return_types or any("CONDITIONING" in str(t) for t in return_types):
+        if any("CONDITIONING" in t for t in output_types):
             text = None
             for field in GenericNodeExtractor._TEXT_FIELDS:
                 val = inputs.get(field)
@@ -94,8 +120,9 @@ class GenericNodeExtractor(NodeMetadataExtractor):
     def update(node_id, outputs, metadata, return_types=None):
         if return_types is None:
             return
-        if "CONDITIONING" not in return_types and not any(
-            "CONDITIONING" in str(t) for t in return_types
+        if not any(
+            "CONDITIONING" in t
+            for t in GenericNodeExtractor._output_types(return_types)
         ):
             return
         if node_id not in metadata.get(PROMPTS, {}):
@@ -361,6 +388,29 @@ class CLIPTextEncodeExtractor(NodeMetadataExtractor):
                 metadata[PROMPTS][node_id]["conditioning"] = conditioning
 
 
+class PromptLMExtractor(CLIPTextEncodeExtractor):
+    """Extractor for PromptLM (Prompt (LoraManager)).
+
+    The node expands wildcards and prepends trigger words at runtime, and
+    returns the expanded prompt as its second output. Capture that output in
+    place of the raw widget text so saved metadata and recipes record the
+    prompt actually used for the generation.
+    """
+
+    @staticmethod
+    def update(node_id, outputs, metadata):
+        CLIPTextEncodeExtractor.update(node_id, outputs, metadata)
+
+        output_tuple = _first_output_tuple(outputs)
+        if not output_tuple or len(output_tuple) < 2:
+            return
+        expanded_text = output_tuple[1]
+        if not isinstance(expanded_text, str):
+            return
+        if node_id in metadata.get(PROMPTS, {}):
+            metadata[PROMPTS][node_id]["text"] = expanded_text
+
+
 class MyOriginalWaifuTextExtractor(NodeMetadataExtractor):
     """Extractor for ComfyUI-MyOriginalWaifu TextProvider nodes."""
 
@@ -584,6 +634,20 @@ class ConditioningCombineExtractor(NodeMetadataExtractor):
         )
 
 
+def _get_model_link_source(metadata, node_id):
+    """Return the upstream node id feeding this node's MODEL input link."""
+    prompt = metadata.get("current_prompt")
+    original_prompt = getattr(prompt, "original_prompt", None)
+    if not original_prompt or node_id not in original_prompt:
+        return None
+    node_inputs = original_prompt[node_id].get("inputs", {})
+    for key in ("MODEL", "model"):
+        link = node_inputs.get(key)
+        if isinstance(link, list) and link:
+            return str(link[0])
+    return None
+
+
 class SetNodeExtractor(NodeMetadataExtractor):
     @staticmethod
     def extract(node_id, inputs, outputs, metadata):
@@ -591,6 +655,20 @@ class SetNodeExtractor(NodeMetadataExtractor):
             return
 
         variable_name = _get_node_variable_name(metadata, node_id, inputs)
+
+        # Record MODEL passthrough as a variable reference so trace_model_path
+        # can follow the matching GetNode back to the real loader — Set/Get
+        # links are virtual and absent from the API prompt.
+        if variable_name:
+            source_node_id = _get_model_link_source(metadata, node_id)
+            if source_node_id is not None:
+                metadata.setdefault(MODELS, {})[node_id] = {
+                    "type": "model_variable",
+                    "variable_name": variable_name,
+                    "source_node_id": source_node_id,
+                    "node_id": node_id,
+                }
+
         conditioning = inputs.get("CONDITIONING")
         if conditioning is None:
             conditioning = inputs.get("conditioning")
@@ -676,11 +754,13 @@ class BaseSamplerExtractor(NodeMetadataExtractor):
             if isinstance(latent, dict) and "samples" in latent:
                 # Extract dimensions from latent tensor
                 samples = latent["samples"]
-                if hasattr(samples, "shape") and len(samples.shape) >= 3:
-                    # Correct shape interpretation: [batch_size, channels, height/8, width/8]
-                    # Multiply by 8 to get actual pixel dimensions
-                    height = int(samples.shape[2] * 8)
-                    width = int(samples.shape[3] * 8)
+                if hasattr(samples, "shape") and len(samples.shape) >= 4:
+                    # Image latents are [batch, channels, height/8, width/8]; video
+                    # latents insert a frame axis but keep the spatial pair last, so
+                    # read the trailing dims. 3D audio latents have no pixel size.
+                    # Multiply by 8 to get actual pixel dimensions.
+                    height = int(samples.shape[-2] * 8)
+                    width = int(samples.shape[-1] * 8)
                     
                     if SIZE not in metadata:
                         metadata[SIZE] = {}
@@ -1138,14 +1218,10 @@ class LoraTextLoaderManagerExtractor(NodeMetadataExtractor):
         if "lora_syntax" in inputs:
             lora_syntax = inputs.get("lora_syntax", "")
             if lora_syntax and isinstance(lora_syntax, str):
-                pattern = r"<lora:([^:>]+):([^:>]+)(?::([^:>]+))?>"
-                matches = re.findall(pattern, lora_syntax, re.IGNORECASE)
-                for match in matches:
-                    lora_name = match[0]
-                    model_strength = float(match[1])
+                for entry in parse_lora_syntax(lora_syntax):
                     active_loras.append({
-                        "name": lora_name,
-                        "strength": round(model_strength, 2)
+                        "name": entry["name"],
+                        "strength": round(entry["model_strength"], 2)
                     })
 
         if active_loras:
@@ -1182,6 +1258,12 @@ class UNETLoaderExtractor(NodeMetadataExtractor):
                 "type": "checkpoint",
                 "node_id": node_id
             }
+
+# Nodes that turn latents into images and therefore provide the preview image
+# for recipe saving. Both native decoders return ``(images,)`` and share the
+# same "first decode wins" capture semantics.
+IMAGE_DECODE_NODE_CLASSES = frozenset({"VAEDecode", "VAEDecodeTiled"})
+
 
 class VAEDecodeExtractor(NodeMetadataExtractor):
     @staticmethod
@@ -1383,6 +1465,13 @@ class MetadataOverwriteExtractor(NodeMetadataExtractor):
 
 # Registry of node-specific extractors
 # Keys are node class names
+# NOTE: keys below are Python class names — the hook matches them against
+# ``obj.__class__.__name__``. py/utils/workflow_analysis.py keeps a
+# static-analysis counterpart of the loader section
+# (_CHECKPOINT_LOADER_MODEL_FIELDS) keyed by the node NAME strings stored in
+# workflow JSON instead (e.g. "Checkpoint Loader (LoraManager)" here is
+# CheckpointLoaderLM below). When loader support is added here, keep that
+# table in sync.
 NODE_EXTRACTORS = {
     # Sampling
     "KSampler": SamplerExtractor,
@@ -1421,6 +1510,7 @@ NODE_EXTRACTORS = {
     "CheckpointLoaderLM": CheckpointLoaderExtractor,  # LoRA Manager
     "UNETLoader": UNETLoaderExtractor,          # Updated to use dedicated extractor
     "UnetLoaderGGUF": UNETLoaderExtractor,  # Updated to use dedicated extractor
+    "UNETLoaderUnified": UNETLoaderExtractor,  # Smart Model Loader MXD (bundles its own GGUF loader)
     "UNETLoaderLM": UNETLoaderExtractor,  # LoRA Manager
     "LoraLoader": LoraLoaderExtractor,
     "LoraLoaderLM": LoraLoaderManagerExtractor,
@@ -1430,7 +1520,7 @@ NODE_EXTRACTORS = {
     # Conditioning
     "CLIPTextEncode": CLIPTextEncodeExtractor,
     "CLIPTextEncodeAttentionBias": CLIPTextEncodeExtractor,  # From https://github.com/silveroxides/ComfyUI_PromptAttention
-    "PromptLM": CLIPTextEncodeExtractor,
+    "PromptLM": PromptLMExtractor,
     "CLIPTextEncodeFlux": CLIPTextEncodeFluxExtractor,  # Add CLIPTextEncodeFlux
     "WAS_Text_to_Conditioning": CLIPTextEncodeExtractor,
     "AdvancedCLIPTextEncode": CLIPTextEncodeExtractor,  # From https://github.com/BlenderNeko/ComfyUI_ADV_CLIP_emb
@@ -1451,6 +1541,7 @@ NODE_EXTRACTORS = {
     "CFGGuider": CFGGuiderExtractor,            # Add CFGGuider
     # Image
     "VAEDecode": VAEDecodeExtractor,  # Added VAEDecode extractor
+    "VAEDecodeTiled": VAEDecodeExtractor,  # Native tiled decoder, same output
     # Metadata overwrite
     "MetadataOverwriteLM": MetadataOverwriteExtractor,
     # Add other nodes as needed

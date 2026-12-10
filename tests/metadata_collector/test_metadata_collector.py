@@ -59,6 +59,12 @@ def test_metadata_hook_installs_and_traces_execution(monkeypatch, metadata_regis
 
     metadata_registry.clear_metadata()
 
+    recorded_caches: list[Any] = []
+    monkeypatch.setattr(
+        "py.metadata_collector.metadata_hook.note_execution_cache",
+        lambda caches: recorded_caches.append(caches),
+    )
+
     prompt = SimpleNamespace(original_prompt={})
     execute_wrapper = fake_execution.execute
     execute_wrapper("server", prompt, {}, None, None, None, "prompt-2")
@@ -66,6 +72,9 @@ def test_metadata_hook_installs_and_traces_execution(monkeypatch, metadata_regis
     registry = MetadataRegistry()
     assert registry.current_prompt_id == "prompt-2"
     assert registry.get_metadata("prompt-2")["current_prompt"] is prompt
+    # The GC freeze guard needs the prompt's CacheSet to tell whether node
+    # outputs (model loaders included) are still cached.
+    assert recorded_caches == [{}]
 
 
 def test_metadata_processor_extracts_generation_params(populated_registry, monkeypatch):
@@ -81,6 +90,10 @@ def test_metadata_processor_extracts_generation_params(populated_registry, monke
     positive_node = MetadataProcessor.trace_node_input(prompt, "cfg_guider", "positive", target_class="CLIPTextEncode")
     assert positive_node == "encode_pos"
 
+    metadata[LORAS]["loader"]["lora_list"][0]["lbw"] = {
+        "enabled": True,
+        "weights": {"IN04": 0.5},
+    }
     params = MetadataProcessor.extract_generation_params(metadata)
     assert params["prompt"] == "A castle on a hill"
     assert params["negative_prompt"] == "low quality"
@@ -177,6 +190,189 @@ def test_attention_bias_clip_text_encode_prompts_are_collected(metadata_registry
     assert sampler_data["is_sampler"] is True
     assert prompt_results["prompt"] == "A <big dog=1.25> on a hill"
     assert prompt_results["negative_prompt"] == "low quality"
+
+
+def test_prompt_lm_records_expanded_wildcard_prompt(metadata_registry, monkeypatch):
+    """PromptLM expands wildcards at runtime; the expanded prompt (second
+    output) must replace the raw widget text in the collected metadata so
+    saved images and recipes record what was actually generated."""
+    prompt_graph = {
+        "encode_pos": {
+            "class_type": "PromptLM",
+            "inputs": {"text": "a photo of __flower__", "clip": ["clip", 0]},
+        },
+        "encode_neg": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "low quality", "clip": ["clip", 0]},
+        },
+        "sampler": {
+            "class_type": "KSampler",
+            "inputs": {
+                "seed": 123,
+                "steps": 20,
+                "cfg": 7.0,
+                "sampler_name": "Euler",
+                "scheduler": "karras",
+                "denoise": 1.0,
+                "positive": ["encode_pos", 0],
+                "negative": ["encode_neg", 0],
+                "latent_image": {"samples": types.SimpleNamespace(shape=(1, 4, 16, 16))},
+            },
+        },
+    }
+    prompt = SimpleNamespace(original_prompt=prompt_graph)
+
+    pos_conditioning = object()
+    neg_conditioning = object()
+
+    monkeypatch.setattr(metadata_processor, "standalone_mode", False)
+
+    metadata_registry.start_collection("prompt-wildcard")
+    metadata_registry.set_current_prompt(prompt)
+
+    metadata_registry.record_node_execution(
+        "encode_pos", "PromptLM", {"text": "a photo of __flower__"}, None
+    )
+    metadata_registry.update_node_execution(
+        "encode_pos", "PromptLM", [(pos_conditioning, "a photo of rose")]
+    )
+    metadata_registry.record_node_execution(
+        "encode_neg", "CLIPTextEncode", {"text": "low quality"}, None
+    )
+    metadata_registry.update_node_execution(
+        "encode_neg", "CLIPTextEncode", [(neg_conditioning,)]
+    )
+    metadata_registry.record_node_execution(
+        "sampler",
+        "KSampler",
+        {
+            "seed": 123,
+            "positive": pos_conditioning,
+            "negative": neg_conditioning,
+            "latent_image": {"samples": types.SimpleNamespace(shape=(1, 4, 16, 16))},
+        },
+        None,
+    )
+
+    metadata = metadata_registry.get_metadata("prompt-wildcard")
+    params = MetadataProcessor.extract_generation_params(metadata)
+
+    assert metadata[PROMPTS]["encode_pos"]["text"] == "a photo of rose"
+    assert params["prompt"] == "a photo of rose"
+    assert params["negative_prompt"] == "low quality"
+
+
+def test_prompt_lm_keeps_raw_text_when_prompt_output_missing(
+    metadata_registry, monkeypatch
+):
+    """If the node output tuple lacks the expanded prompt slot, the raw
+    widget text recorded during extract must be preserved."""
+    monkeypatch.setattr(metadata_processor, "standalone_mode", False)
+
+    metadata_registry.start_collection("prompt-wildcard-fallback")
+    metadata_registry.set_current_prompt(SimpleNamespace(original_prompt={}))
+
+    conditioning = object()
+    metadata_registry.record_node_execution(
+        "encode_pos", "PromptLM", {"text": "a photo of __flower__"}, None
+    )
+    metadata_registry.update_node_execution(
+        "encode_pos", "PromptLM", [(conditioning,)]
+    )
+
+    metadata = metadata_registry.get_metadata("prompt-wildcard-fallback")
+
+    assert metadata[PROMPTS]["encode_pos"]["text"] == "a photo of __flower__"
+    assert metadata[PROMPTS]["encode_pos"]["conditioning"] is conditioning
+
+
+def test_prompt_lm_drops_comment_lines_from_saved_prompt(
+    metadata_registry, monkeypatch
+):
+    """Saved image metadata records the PROMPT output of PromptLM, which is
+    the text that reached the encoder. `//` comment lines are not prompt text,
+    so they must not leak into saved metadata or recipes."""
+    from py.nodes.prompt import PromptLM
+
+    raw_text = "//Lighting\nSoft dim daylight\n\n//Pose\nStanding"
+    encoded_text = "Soft dim daylight\n\nStanding"
+
+    class StubService:
+        def expand_text(self, text, seed=None):
+            assert text == encoded_text
+            return text
+
+    class StubEncoder:
+        def encode(self, clip, prompt):
+            assert prompt == encoded_text
+            return ("conditioning",)
+
+    monkeypatch.setattr("py.nodes.prompt.get_wildcard_service", lambda: StubService())
+    monkeypatch.setattr("nodes.CLIPTextEncode", lambda: StubEncoder(), raising=False)
+    monkeypatch.setattr(metadata_processor, "standalone_mode", False)
+
+    conditioning, prompt_text = PromptLM().encode(raw_text, "clip")
+    assert prompt_text == encoded_text
+
+    prompt_graph = {
+        "encode_pos": {
+            "class_type": "PromptLM",
+            "inputs": {"text": raw_text, "clip": ["clip", 0]},
+        },
+        "encode_neg": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "low quality", "clip": ["clip", 0]},
+        },
+        "sampler": {
+            "class_type": "KSampler",
+            "inputs": {
+                "seed": 123,
+                "steps": 20,
+                "cfg": 7.0,
+                "sampler_name": "Euler",
+                "scheduler": "karras",
+                "denoise": 1.0,
+                "positive": ["encode_pos", 0],
+                "negative": ["encode_neg", 0],
+                "latent_image": {"samples": types.SimpleNamespace(shape=(1, 4, 16, 16))},
+            },
+        },
+    }
+
+    neg_conditioning = object()
+
+    metadata_registry.start_collection("prompt-comments")
+    metadata_registry.set_current_prompt(SimpleNamespace(original_prompt=prompt_graph))
+    metadata_registry.record_node_execution(
+        "encode_pos", "PromptLM", {"text": raw_text}, None
+    )
+    metadata_registry.update_node_execution(
+        "encode_pos", "PromptLM", [(conditioning, prompt_text)]
+    )
+    metadata_registry.record_node_execution(
+        "encode_neg", "CLIPTextEncode", {"text": "low quality"}, None
+    )
+    metadata_registry.update_node_execution(
+        "encode_neg", "CLIPTextEncode", [(neg_conditioning,)]
+    )
+    metadata_registry.record_node_execution(
+        "sampler",
+        "KSampler",
+        {
+            "seed": 123,
+            "positive": conditioning,
+            "negative": neg_conditioning,
+            "latent_image": {"samples": types.SimpleNamespace(shape=(1, 4, 16, 16))},
+        },
+        None,
+    )
+
+    metadata = metadata_registry.get_metadata("prompt-comments")
+    params = MetadataProcessor.extract_generation_params(metadata)
+
+    assert metadata[PROMPTS]["encode_pos"]["text"] == encoded_text
+    assert params["prompt"] == encoded_text
+    assert "//" not in params["prompt"]
 
 
 def test_myoriginalwaifu_text_provider_uses_processed_prompt_outputs(
@@ -1300,6 +1496,103 @@ def test_lora_manager_checkpoint_and_unet_loaders_extract_models(metadata_regist
     }
 
 
+def test_generic_extractor_ignores_auxiliary_model_output_types(metadata_registry):
+    """An upscale model loader outputs UPSCALE_MODEL, not MODEL.
+
+    Substring matching used to accept every "*_MODEL" output type, which
+    recorded the upscaler as a checkpoint and let it leak into %model% /
+    "Model:" whenever the primary-model trace dead-ended.
+    """
+    metadata_registry.start_collection("prompt-upscale")
+    metadata_registry.set_current_prompt(SimpleNamespace(original_prompt={}))
+
+    metadata_registry.record_node_execution(
+        "upscale_node",
+        "UpscaleModelLoader",
+        {"model_name": ["4x-UltraSharp.pth"]},
+        None,
+        return_types=("UPSCALE_MODEL",),
+    )
+
+    metadata = metadata_registry.get_metadata("prompt-upscale")
+    assert "upscale_node" not in metadata[MODELS]
+
+
+def test_smart_model_loader_mxd_unet_is_extracted(metadata_registry):
+    """UNETLoaderUnified (Smart Model Loader MXD) records its diffusion model."""
+    metadata_registry.start_collection("prompt-mxd")
+
+    metadata_registry.record_node_execution(
+        "mxd_node",
+        "UNETLoaderUnified",
+        {"unet_name": ["flux1-dev-Q8_0.gguf"]},
+        None,
+    )
+
+    metadata = metadata_registry.get_metadata("prompt-mxd")
+    assert metadata[MODELS]["mxd_node"] == {
+        "name": "flux1-dev-Q8_0.gguf",
+        "type": "checkpoint",
+        "node_id": "mxd_node",
+    }
+
+
+def test_dead_end_trace_falls_back_to_diffusion_model_not_upscaler(metadata_registry):
+    """When the model chain cannot be traced, the first-recorded entry wins.
+
+    In a post-upscale workflow "Load Upscale Model" executes before the
+    diffusion-model loader, so a misclassified upscaler became the fallback
+    primary model (issue #1218). It must not enter MODELS at all.
+    """
+    graph = {
+        "7": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": "4x-UltraSharp.pth"}},
+        "1": {"class_type": "UNETLoaderUnified", "inputs": {"unet_name": "flux1-dev-Q8_0.gguf"}},
+        # A model-path node the tracer cannot follow (no "model" input).
+        "2": {"class_type": "ModelMergeSimple", "inputs": {"model1": ["1", 0], "model2": ["1", 0]}},
+        "3": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["2", 0],
+                "seed": 1,
+                "steps": 20,
+                "cfg": 7.0,
+                "sampler_name": "euler",
+                "scheduler": "normal",
+                "denoise": 1.0,
+            },
+        },
+        "4": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0]}},
+        "5": {"class_type": "SaveImageLM", "inputs": {"images": ["4", 0]}},
+    }
+    metadata_registry.start_collection("prompt-fallback")
+    metadata_registry.set_current_prompt(SimpleNamespace(original_prompt=graph))
+
+    metadata_registry.record_node_execution(
+        "7", "UpscaleModelLoader", {"model_name": ["4x-UltraSharp.pth"]}, None,
+        return_types=("UPSCALE_MODEL",),
+    )
+    metadata_registry.record_node_execution(
+        "1", "UNETLoaderUnified", {"unet_name": ["flux1-dev-Q8_0.gguf"]}, None,
+    )
+    metadata_registry.record_node_execution(
+        "3", "KSampler", {
+            "model": ["2", 0], "seed": 1, "steps": 20, "cfg": 7.0,
+            "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0,
+        }, None,
+    )
+    metadata_registry.record_node_execution(
+        "4", "VAEDecode", {"samples": ["3", 0]}, None,
+    )
+
+    metadata = metadata_registry.get_metadata("prompt-fallback")
+
+    assert MetadataProcessor.trace_model_path(
+        metadata, metadata["current_prompt"], "3"
+    ) is None
+    params = MetadataProcessor.extract_generation_params(metadata, "5")
+    assert params["checkpoint"] == "flux1-dev-Q8_0.gguf"
+
+
 # ---------------------------------------------------------------------------
 # MetadataOverwriteExtractor & overwrite merge tests
 # ---------------------------------------------------------------------------
@@ -1507,6 +1800,83 @@ def test_extract_generation_params_applies_overwrite(metadata_registry, populate
     assert params["checkpoint"] == "model.safetensors"
 
     registry_obj.clear_metadata()
+
+
+def test_extract_generation_params_skips_wired_overwrite(metadata_registry, populated_registry, monkeypatch):
+    """An overwrite node wired into a Save Image node is scoped to that
+    connection and must not leak into the global overwrite merge."""
+    import py.metadata_collector.metadata_processor as mp
+
+    monkeypatch.setattr(mp, "standalone_mode", False)
+
+    metadata = populated_registry["metadata"]
+    registry_obj = populated_registry["registry"]
+
+    # Prompt graph: a Save node whose metadata input is wired to ow-wired,
+    # plus a second, unconnected overwrite node.
+    prompt_graph = dict(populated_registry["prompt"].original_prompt)
+    prompt_graph["ow-wired"] = {
+        "class_type": "Metadata Overwrite (LoraManager)",
+        "inputs": {},
+    }
+    prompt_graph["ow-global"] = {
+        "class_type": "Metadata Overwrite (LoraManager)",
+        "inputs": {},
+    }
+    prompt_graph["save"] = {
+        "class_type": "Save Image (LoraManager)",
+        "inputs": {"images": ["vae", 0], "metadata": ["ow-wired", 0]},
+    }
+
+    registry_obj.start_collection("promptA")
+    registry_obj.set_current_prompt(SimpleNamespace(original_prompt=prompt_graph))
+    metadata2 = registry_obj.prompt_metadata["promptA"]
+
+    metadata2[OVERWRITE] = {
+        "ow-wired": {
+            "parameters": {"prompt": "stage two prompt"},
+            "node_id": "ow-wired",
+        },
+        "ow-global": {
+            "parameters": {"seed": 777},
+            "node_id": "ow-global",
+        },
+    }
+    for cat in ("models", "prompts", "sampling", "loras", "size", "images"):
+        if cat in metadata:
+            metadata2[cat] = metadata[cat]
+    metadata2["execution_order"] = metadata["execution_order"]
+
+    params = MetadataProcessor.extract_generation_params(metadata2, id="vae")
+
+    # Unwired overwrite still applies globally
+    assert params["seed"] == 777
+    # Wired overwrite must NOT leak into the global merge
+    assert params["prompt"] == "A castle on a hill"
+
+    registry_obj.clear_metadata()
+
+
+def test_apply_overwrite_params_bridges_model_to_checkpoint():
+    """The shared merge helper applies truthy values, keeps wired clip_skip=0,
+    and bridges the overwrite node's "model" field to "checkpoint"."""
+    params = {"prompt": "auto", "checkpoint": "auto.safetensors", "clip_skip": "1"}
+
+    result = MetadataProcessor.apply_overwrite_params(
+        params,
+        {
+            "prompt": "manual prompt",
+            "model": "wired_model.safetensors",
+            "seed": 0,  # falsy — must not overwrite
+            "clip_skip": 0,  # valid wired value — must overwrite
+        },
+    )
+
+    assert result["prompt"] == "manual prompt"
+    assert result["checkpoint"] == "wired_model.safetensors"
+    assert "model" not in result
+    assert result["clip_skip"] == 0
+    assert "seed" not in result
 
 
 def test_extract_generation_params_overwrite_falsy_skipped(metadata_registry, populated_registry, monkeypatch):

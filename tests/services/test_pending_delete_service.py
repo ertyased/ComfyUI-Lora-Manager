@@ -1,9 +1,10 @@
 """Tests for :mod:`py.services.pending_delete_service`.
 
 Covers the staging service contract: stage (model + recipe), undo (with
-partial-undo retry and occupied-path protection), merge (with rollback and a
-fresh purge timer), purge (expired-only, quarantine of malformed batches,
-per-file lock tolerance) and the scanner exclusion of the staging directory.
+partial-undo retry and occupied-path protection), merge (manifest-only: no
+file moves, cross-root safe, with a fresh purge timer), purge (expired-only,
+quarantine of malformed batches, per-file lock tolerance) and the scanner
+exclusion of the staging directory.
 
 Deterministic time control: no real sleeps - tests rewrite ``expires_at`` in
 the manifest or monkeypatch time functions instead.
@@ -16,6 +17,7 @@ import errno
 import json
 import os
 import shutil
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -538,9 +540,12 @@ async def test_j_stale_timer_purge_batch_noop(tmp_path: Path, monkeypatch) -> No
 
 
 # ---------------------------------------------------------------------------
-# (k) MERGE -> single manifest, re-anchored expiry, all files under winner
+# (k) MERGE -> single manifest, re-anchored expiry, staged files stay in
+#     their OWN batch dirs (manifest-only merge: no moves, no IO, no EXDEV)
 # ---------------------------------------------------------------------------
-async def test_k_merge_produces_single_manifest_and_moves_all_files(tmp_path: Path, monkeypatch) -> None:
+async def test_k_merge_is_manifest_only_and_leaves_files_in_place(
+    tmp_path: Path, monkeypatch,
+) -> None:
     root = tmp_path / "loras"
     root.mkdir()
     _spy_purge_timers(monkeypatch)
@@ -581,20 +586,23 @@ async def test_k_merge_produces_single_manifest_and_moves_all_files(tmp_path: Pa
     assert manifest["batch_id"] == bid_a
     assert len(manifest["entries"]) == 3
     assert before_merge + PENDING_DELETE_TTL_SECONDS - 2 <= manifest["expires_at"] <= before_merge + PENDING_DELETE_TTL_SECONDS + 2
+    assert manifest["merged_sources"] == [str(loser_dir)]
 
+    # Entry staged paths were NOT rewritten: every file keeps living in its
+    # own batch dir, byte-identical.
     staged_paths = [entry["staged"] for entry in manifest["entries"]]
     assert len(staged_paths) == 3
-    for staged in staged_paths:
-        assert str(staged).startswith(str(winner_dir))
-        assert os.path.exists(staged)
-
-    # Byte-compare: no file dropped.
+    assert all(os.path.exists(staged) for staged in staged_paths)
     assert (winner_dir / "alpha.safetensors").read_bytes() == b"alpha-data"
     assert (winner_dir / "alpha.metadata.json").read_bytes() == b"alpha-meta"
-    assert (winner_dir / "beta.safetensors").read_bytes() == b"beta-data"
+    assert not (winner_dir / "beta.safetensors").exists()
+    assert (loser_dir / "beta.safetensors").read_bytes() == b"beta-data"
 
-    # Loser batch dir removed (after being empty).
-    assert not loser_dir.exists()
+    # The loser dir is retained as physical storage and stamped merged_into so
+    # its own timer / sweep / direct undo no-op.
+    assert loser_dir.is_dir()
+    loser_manifest = json.loads((loser_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert loser_manifest["merged_into"] == bid_a
 
 
 # ---------------------------------------------------------------------------
@@ -668,28 +676,32 @@ async def test_k3_merge_then_purge_empties_and_removes_winner_dir(tmp_path: Path
     assert not winner_dir.exists()
     assert not (root / "alpha.safetensors").exists()
     assert not (root / "beta.safetensors").exists()
+    # The loser storage dir is cleaned up with the merged batch.
+    assert not (root / PENDING_DELETE_DIR_NAME / bid_b).exists()
 
 
 # ---------------------------------------------------------------------------
-# (l) MERGE MOVE FAILURE -> rollback, all batches intact, sequential undo works
+# (l) CROSS-ROOT MERGE (the real-world EXDEV case) -> manifest-only merge
+#     succeeds, files stay in their own roots, ONE undo restores everything
 # ---------------------------------------------------------------------------
-async def test_l_merge_move_failure_rolls_back(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "loras"
-    root.mkdir()
+async def test_l_cross_root_merge_succeeds_without_moving_files(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    root_a = tmp_path / "loras_a"
+    root_a.mkdir()
+    root_b = tmp_path / "loras_b"
+    root_b.mkdir()
     _spy_purge_timers(monkeypatch)
 
     service = await PendingDeleteService.get_instance()
-    a1 = root / "alpha.safetensors"
-    a1.write_bytes(b"alpha-data")
-    bid_a = await _stage_simple(service, root, "alpha")
-    # Loser has TWO files so a move fails after the first was already moved.
-    b1 = root / "beta.safetensors"
+    bid_a = await _stage_simple(service, root_a, "alpha")
+    b1 = root_b / "beta.safetensors"
     b1.write_bytes(b"beta-data")
-    b2 = root / "beta.metadata.json"
+    b2 = root_b / "beta.metadata.json"
     b2.write_bytes(b"beta-meta")
     bid_b = await service.stage_model_delete(
-        scanner=ScannerForStage([root]),
-        target_dir=str(root),
+        scanner=ScannerForStage([root_b]),
+        target_dir=str(root_b),
         file_name="beta",
         main_extension=".safetensors",
         original_file_path=str(b1),
@@ -697,77 +709,60 @@ async def test_l_merge_move_failure_rolls_back(tmp_path: Path, monkeypatch) -> N
     )
     assert bid_b is not None
 
-    real_rename = os.rename
-    calls = {"n": 0}
-    fail_next = {"enabled": True}
+    # The batches live under DIFFERENT roots (a real os.rename would raise
+    # EXDEV here); the manifest-only merge must not move a single byte.
+    assert await service.merge_batches([bid_a, bid_b]) == bid_a
 
-    def flaky_rename(src: str, dst: str) -> None:
-        calls["n"] += 1
-        if fail_next["enabled"] and calls["n"] == 2:
-            raise OSError("simulated move failure")
-        return real_rename(src, dst)
-
-    monkeypatch.setattr("py.services.pending_delete_service.os.rename", flaky_rename)
-
-    result = await service.merge_batches([bid_a, bid_b])
-    assert result is None
-
-    # Already-moved file moved back; both batch dirs + manifests + files intact.
-    winner_dir = root / PENDING_DELETE_DIR_NAME / bid_a
-    loser_dir = root / PENDING_DELETE_DIR_NAME / bid_b
-    assert winner_dir.is_dir()
-    assert loser_dir.is_dir()
-    assert (winner_dir / "manifest.json").exists()
-    assert (loser_dir / "manifest.json").exists()
+    loser_dir = root_b / PENDING_DELETE_DIR_NAME / bid_b
     assert (loser_dir / "beta.safetensors").read_bytes() == b"beta-data"
     assert (loser_dir / "beta.metadata.json").read_bytes() == b"beta-meta"
-    assert (winner_dir / "alpha.safetensors").read_bytes() == b"alpha-data"
+    assert not (root_b / "beta.safetensors").exists()
 
-    # Sequential undo of each constituent batch restores every file.
-    fail_next["enabled"] = False
+    # ONE undo of the merged batch restores files living in both roots.
     await service.undo(bid_a)
-    await service.undo(bid_b)
-    assert a1.read_bytes() == b"alpha-data"
-    assert b1.read_bytes() == b"beta-data"
-    assert b2.read_bytes() == b"beta-meta"
+    assert (root_a / "alpha.safetensors").read_bytes() == b"alpha-data"
+    assert (root_b / "beta.safetensors").read_bytes() == b"beta-data"
+    assert (root_b / "beta.metadata.json").read_bytes() == b"beta-meta"
+    assert not (root_a / PENDING_DELETE_DIR_NAME / bid_a).exists()
+    assert not (root_b / PENDING_DELETE_DIR_NAME / bid_b).exists()
 
 
 # ---------------------------------------------------------------------------
-# (l2) MERGE SAME-BASENAME COLLISION -> abort + rollback, never overwrite
+# (l2) SAME-BASENAME MERGE -> files never move, so identical basenames cannot
+#      collide; ONE undo restores each file to its own folder
 # ---------------------------------------------------------------------------
-async def test_l2_merge_basename_collision_aborts_without_dropping_files(
-    tmp_path: Path, monkeypatch
+async def test_l2_merge_same_basename_keeps_both_files(
+    tmp_path: Path, monkeypatch,
 ) -> None:
     root = tmp_path / "loras"
     root.mkdir()
-    _spy_purge_timers(monkeypatch)
-
-    service = await PendingDeleteService.get_instance()
     sub_a = root / "a"
     sub_a.mkdir()
     sub_b = root / "b"
     sub_b.mkdir()
+    _spy_purge_timers(monkeypatch)
+
+    service = await PendingDeleteService.get_instance()
     # Two distinct files that share the same basename after staging.
     bid_a = await _stage_simple(service, sub_a, "model")
     bid_b = await _stage_simple(service, sub_b, "model")
 
-    result = await service.merge_batches([bid_a, bid_b])
-    assert result is None
+    # Manifest-only merge never moves files, so the identical basenames cannot
+    # overwrite each other - the merge succeeds into ONE undoable batch.
+    assert await service.merge_batches([bid_a, bid_b]) == bid_a
 
-    # No file dropped: both staged files exist in their own batch dirs.
+    # Both staged files still exist in their own batch dirs, byte-identical.
     a_dir = sub_a / PENDING_DELETE_DIR_NAME / bid_a
     b_dir = sub_b / PENDING_DELETE_DIR_NAME / bid_b
     assert (a_dir / "model.safetensors").read_bytes() == b"model-data"
     assert (b_dir / "model.safetensors").read_bytes() == b"model-data"
-    assert a_dir.is_dir() and b_dir.is_dir()
-    assert (a_dir / "manifest.json").exists()
-    assert (b_dir / "manifest.json").exists()
 
-    # Sequential undo of each constituent batch restores every original.
+    # One undo restores every original, each into its own folder.
     await service.undo(bid_a)
-    await service.undo(bid_b)
     assert (sub_a / "model.safetensors").read_bytes() == b"model-data"
     assert (sub_b / "model.safetensors").read_bytes() == b"model-data"
+    assert not a_dir.exists()
+    assert not b_dir.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -837,6 +832,7 @@ class DummyScannerForWalk(ModelScanner):
         *,
         hash_index: Any = None,
         excluded_models: Optional[List[str]] = None,
+        precomputed_sha256: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         rel_path = os.path.relpath(file_path, root_path)
         name = os.path.splitext(os.path.basename(file_path))[0]
@@ -906,7 +902,7 @@ async def test_p_checkpoint_pending_discovery_excludes_staging(tmp_path: Path, m
 
     pending = await scanner._find_pending_models_from_filesystem()
     paths = [entry["file_path"] for entry in pending]
-    assert str(root / "real.safetensors") in paths
+    assert str(root / "real.safetensors").replace(os.sep, "/") in paths
     assert not any(PENDING_DELETE_DIR_NAME in p for p in paths)
 
 
@@ -926,7 +922,7 @@ async def test_p_usage_stats_lookup_excludes_staging(tmp_path: Path) -> None:
     )
 
     # Staged file is not matched; only the real one is returned.
-    assert result == str(root / "mycheckpoint.safetensors")
+    assert result == str(root / "mycheckpoint.safetensors").replace(os.sep, "/")
 
 
 # ---------------------------------------------------------------------------
@@ -1575,7 +1571,8 @@ async def test_reg_d_quarantine_removes_registry_entry(tmp_path: Path) -> None:
     assert (batch_dir.with_name(f"{batch_id}.orphaned")).is_dir()
 
 
-# (e) merge success: winner present + losers removed; EXDEV-abort: unchanged
+# (e) merge success: winner present + losers forgotten; unresolvable-winner
+#     abort: registry unchanged
 async def test_reg_e_merge_registry_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1594,13 +1591,18 @@ async def test_reg_e_merge_registry_lifecycle(
     assert bid_b not in service._known_batch_dirs
     assert bid_c in service._known_batch_dirs
 
-    # EXDEV-abort: registry untouched.
-    def exdev_rename(src: str, dst: str) -> None:
-        raise OSError(errno.EXDEV, "Invalid cross-device link", src, dst)
+    # Merge with an unresolvable winner: registry untouched (the caller
+    # falls back to the batch_ids array contract).
+    real_find = service._find_batch_dir
 
-    monkeypatch.setattr("py.services.pending_delete_service.os.rename", exdev_rename)
+    async def _unresolvable(batch_id: str) -> Optional[str]:
+        if batch_id == bid_c:
+            return None
+        return await real_find(batch_id)
+
+    monkeypatch.setattr(service, "_find_batch_dir", _unresolvable)
     before = dict(service._known_batch_dirs)
-    assert await service.merge_batches([bid_a, bid_c]) is None
+    assert await service.merge_batches([bid_c]) is None
     assert dict(service._known_batch_dirs) == before
 
 
@@ -1683,6 +1685,190 @@ async def test_reg_g_reconciliation_finds_external_batches(
     assert service._known_batch_dirs.get("ext-fresh") == str(fresh_dir)
 
 
+# (g2) reconciliation runs the filesystem walk off the event loop so a large
+#      or slow library cannot block startup
+async def test_reg_g2_reconciliation_walk_runs_in_worker_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "loras"
+    root.mkdir()
+    (root / PENDING_DELETE_DIR_NAME).mkdir()
+    await _register_model_root(monkeypatch, lora_roots=[root])
+
+    loop_thread = threading.get_ident()
+    walk_threads: List[int] = []
+    real_walk = os.walk
+
+    def _recording_walk(*args: Any, **kwargs: Any):
+        walk_threads.append(threading.get_ident())
+        return real_walk(*args, **kwargs)
+
+    monkeypatch.setattr(os, "walk", _recording_walk)
+
+    service = await PendingDeleteService.get_instance()
+    await service._reconcile_scan_roots()
+
+    assert walk_threads, "reconciliation never walked the model roots"
+    assert all(thread_id != loop_thread for thread_id in walk_threads)
+
+
+async def test_startup_empty_reconciled_index_skips_root_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "loras"
+    (root / "nested").mkdir(parents=True)
+    await _register_model_root(monkeypatch, lora_roots=[root])
+    service = await PendingDeleteService.get_instance()
+
+    # The first startup is the legacy migration and may walk the roots.
+    await service.purge_expired(startup=True)
+    _reset_pending_delete_service()
+    fresh = await PendingDeleteService.get_instance()
+
+    def _unexpected_walk(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("reconciled startup must not walk model roots")
+
+    monkeypatch.setattr(os, "walk", _unexpected_walk)
+    assert await fresh.purge_expired(startup=True) == 0
+
+
+async def test_startup_invalid_index_batches_force_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "loras"
+    root.mkdir()
+    await _register_model_root(monkeypatch, lora_roots=[root])
+    service = await PendingDeleteService.get_instance()
+    Path(service._pending_delete_index_path()).write_text(
+        json.dumps({"version": 1, "reconciled": True, "batches": []}),
+        encoding="utf-8",
+    )
+    real_walk = os.walk
+    walked_roots: List[str] = []
+
+    def _recording_walk(path: str, *args: Any, **kwargs: Any) -> Any:
+        walked_roots.append(path)
+        return real_walk(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "walk", _recording_walk)
+    await service.purge_expired(startup=True)
+
+    assert walked_roots == [str(root)]
+
+
+async def test_startup_purges_indexed_expired_batch_without_root_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "loras"
+    root.mkdir()
+    await _register_model_root(monkeypatch, lora_roots=[root])
+    service = await PendingDeleteService.get_instance()
+    await service.purge_expired(startup=True)
+    batch_id = await _stage_simple(service, root, "model")
+    batch_dir = root / PENDING_DELETE_DIR_NAME / batch_id
+    manifest_path = batch_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["expires_at"] = int(time.time()) - 10
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    _reset_pending_delete_service()
+    fresh = await PendingDeleteService.get_instance()
+
+    def _unexpected_walk(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("indexed batch must not trigger a model-root walk")
+
+    monkeypatch.setattr(os, "walk", _unexpected_walk)
+    await fresh.purge_expired(startup=True)
+
+    assert not batch_dir.exists()
+    index = json.loads(
+        Path(fresh._pending_delete_index_path()).read_text(encoding="utf-8")
+    )
+    assert index == {"version": 1, "reconciled": True, "batches": {}}
+
+
+async def test_startup_recovers_indexed_crash_leftover_without_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "loras"
+    root.mkdir()
+    await _register_model_root(monkeypatch, lora_roots=[root])
+    service = await PendingDeleteService.get_instance()
+    await service.purge_expired(startup=True)
+    batch_id = await _stage_simple(service, root, "model")
+    batch_dir = root / PENDING_DELETE_DIR_NAME / batch_id
+    (batch_dir / "manifest.json").unlink()
+
+    # Simulate a crash after moving the model but before writing its manifest.
+    _reset_pending_delete_service()
+    fresh = await PendingDeleteService.get_instance()
+
+    def _unexpected_walk(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("indexed crash leftover must not need a root walk")
+
+    monkeypatch.setattr(os, "walk", _unexpected_walk)
+    await fresh.purge_expired(startup=True)
+
+    orphaned = batch_dir.with_name(f"{batch_id}.orphaned")
+    assert (orphaned / "model.safetensors").read_bytes() == b"model-data"
+    assert not batch_dir.exists()
+
+
+async def test_stage_persists_index_before_moving_model_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "loras"
+    root.mkdir()
+    service = await PendingDeleteService.get_instance()
+    original_rename = service._rename_artifacts_into_batch
+
+    def _assert_indexed_then_rename(
+        batch_dir: str,
+        artifacts: Sequence[str],
+        staged_pairs: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        index = json.loads(
+            Path(service._pending_delete_index_path()).read_text(encoding="utf-8")
+        )
+        assert index["batches"][os.path.basename(batch_dir)] == batch_dir
+        assert all(os.path.exists(path) for path in artifacts)
+        return original_rename(batch_dir, artifacts, staged_pairs)
+
+    monkeypatch.setattr(
+        service, "_rename_artifacts_into_batch", _assert_indexed_then_rename
+    )
+    batch_id = await _stage_simple(service, root, "model")
+    assert batch_id in service._known_batch_dirs
+
+
+async def test_stage_index_failure_leaves_model_at_original_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "loras"
+    root.mkdir()
+    service = await PendingDeleteService.get_instance()
+
+    def _fail_index_write() -> None:
+        raise OSError("index unavailable")
+
+    monkeypatch.setattr(service, "_write_persistent_index", _fail_index_write)
+    model = root / "model.safetensors"
+    model.write_bytes(b"model-data")
+
+    result = await service.stage_model_delete(
+        scanner=ScannerForStage([root]),
+        target_dir=str(root),
+        file_name="model",
+        main_extension=".safetensors",
+        original_file_path=str(model),
+        cached_entry=None,
+    )
+
+    assert result is None
+    assert model.read_bytes() == b"model-data"
+    assert not (root / PENDING_DELETE_DIR_NAME).exists()
+
+
 # (h) _find_batch_dir with cleared registry locates + registers (restart sim)
 async def test_reg_h_find_batch_dir_restart_simulation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1735,8 +1921,8 @@ async def test_reg_i_purge_iteration_uses_snapshot(
         assert not (root / PENDING_DELETE_DIR_NAME / batch_id).exists()
 
 
-# (j) STARTUP SWEEP PIN: the startup sweep task passes scan_roots=True
-async def test_reg_j_startup_sweep_passes_scan_roots_true(
+# (j) STARTUP SWEEP PIN: startup uses the persistent-index-aware sweep
+async def test_reg_j_startup_sweep_uses_persistent_index(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from py import lora_manager
@@ -1744,8 +1930,8 @@ async def test_reg_j_startup_sweep_passes_scan_roots_true(
     sweep_calls: List[Dict[str, Any]] = []
 
     class _SpySweepService:
-        async def purge_expired(self, scan_roots: bool = False) -> int:
-            sweep_calls.append({"scan_roots": scan_roots})
+        async def purge_expired(self, startup: bool = False) -> int:
+            sweep_calls.append({"startup": startup})
             return 0
 
     async def _fake_get_service() -> _SpySweepService:
@@ -1828,9 +2014,9 @@ async def test_reg_j_startup_sweep_passes_scan_roots_true(
             # spy's purge_expired so it records its invocation arguments.
             await sweep_coro
 
-    # The startup sweep must invoke purge_expired with scan_roots=True (the
-    # reconciliation flag) - forgetting it would break restart cleanup.
-    assert sweep_calls == [{"scan_roots": True}]
+    # Startup must opt into persistent-index restoration; the full root walk
+    # remains available through purge_expired(scan_roots=True).
+    assert sweep_calls == [{"startup": True}]
 
 
 # ---------------------------------------------------------------------------
@@ -2239,41 +2425,120 @@ async def test_symlink4_folder_deleted_edge_forgets_stale_registry(
     assert not batch_dir.exists()
 
 
-# (e) MERGE EXDEV-ABORT: a cross-volume merge abort leaves the registry
-#     untouched AND the constituent batches individually undoable - sequential
-#     undo after the abort restores every file. (The merge-success winner/loser
-#     registry half is covered by test_reg_e; this adds the post-abort undo
-#     proof.)
-async def test_symlink5_merge_exdev_abort_registry_unchanged_then_sequential_undo(
+# (e) CROSS-VOLUME MERGE (the real-world EXDEV case): the manifest-only
+#     merge succeeds across staging roots, the loser leaves the registry, and
+#     ONE undo of the merged batch restores every file - no sequential
+#     per-batch undo needed.
+async def test_symlink5_cross_volume_merge_then_one_undo_restores_everything(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root_a = tmp_path / "vol_a"
+    root_a.mkdir()
+    root_b = tmp_path / "vol_b"
+    root_b.mkdir()
+    _spy_purge_timers(monkeypatch)
+    service = await PendingDeleteService.get_instance()
+    bid_a = await _stage_simple(service, root_a, "alpha")
+    bid_b = await _stage_simple(service, root_b, "beta")
+    assert set(service._known_batch_dirs) == {bid_a, bid_b}
+
+    # Files live on different roots (an os.rename across them would EXDEV);
+    # the manifest-only merge succeeds and the loser leaves the registry.
+    assert await service.merge_batches([bid_a, bid_b]) == bid_a
+    assert bid_a in service._known_batch_dirs
+    assert bid_b not in service._known_batch_dirs
+
+    # One undo of the merged batch restores files living on both "volumes".
+    await service.undo(bid_a)
+    assert (root_a / "alpha.safetensors").read_bytes() == b"alpha-data"
+    assert (root_b / "beta.safetensors").read_bytes() == b"beta-data"
+    assert not (root_a / PENDING_DELETE_DIR_NAME / bid_a).exists()
+    assert not (root_b / PENDING_DELETE_DIR_NAME / bid_b).exists()
+    staging = root_a / PENDING_DELETE_DIR_NAME
+    assert not staging.exists() or not any(staging.iterdir())
+
+
+# ---------------------------------------------------------------------------
+# (n) the staging CONTAINER is dropped with its last batch (issue #1145)
+# ---------------------------------------------------------------------------
+async def test_n_purge_removes_the_empty_staging_container(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`.lm-pending-delete` is a container, not a record of a pending delete.
+
+    Leaving it behind made every later folder delete (and rename) answer "A
+    deletion is still pending inside this folder" forever, because the folder
+    manifest only matched the directory name.
+    """
+    root = tmp_path / "loras"
+    root.mkdir()
+    await _register_model_root(monkeypatch, lora_roots=[root])
+
+    service = await PendingDeleteService.get_instance()
+    batch_id = await _stage_simple(service, root, "expired")
+
+    manifest_path = root / PENDING_DELETE_DIR_NAME / batch_id / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["expires_at"] = int(time.time()) - 10
+    manifest_path.write_text(json.dumps(manifest))
+
+    await service.purge_expired()
+
+    assert not (root / PENDING_DELETE_DIR_NAME).exists()
+
+
+async def test_n_undo_removes_the_empty_staging_container(
+    tmp_path: Path, monkeypatch
 ) -> None:
     root = tmp_path / "loras"
     root.mkdir()
-    _spy_purge_timers(monkeypatch)
+    await _register_model_root(monkeypatch, lora_roots=[root])
+
     service = await PendingDeleteService.get_instance()
-    bid_a = await _stage_simple(service, root, "alpha")
-    bid_b = await _stage_simple(service, root, "beta")
-    assert set(service._known_batch_dirs) == {bid_a, bid_b}
+    batch_id = await _stage_simple(service, root, "restored")
 
-    real_rename = os.rename
-    fail_next = {"enabled": True}
+    await service.undo(batch_id)
 
-    def exdev_rename(src: str, dst: str) -> None:
-        if fail_next["enabled"]:
-            raise OSError(errno.EXDEV, "Invalid cross-device link", src, dst)
-        return real_rename(src, dst)
+    assert (root / "restored.safetensors").exists()
+    assert not (root / PENDING_DELETE_DIR_NAME).exists()
 
-    monkeypatch.setattr("py.services.pending_delete_service.os.rename", exdev_rename)
 
-    before = dict(service._known_batch_dirs)
-    assert await service.merge_batches([bid_a, bid_b]) is None
-    assert dict(service._known_batch_dirs) == before
+async def test_n_container_survives_while_another_batch_is_staged(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Only the last batch out drops the container."""
+    root = tmp_path / "loras"
+    root.mkdir()
+    await _register_model_root(monkeypatch, lora_roots=[root])
 
-    # Sequential undo of the constituents after the abort restores everything.
-    fail_next["enabled"] = False
-    await service.undo(bid_a)
-    await service.undo(bid_b)
-    assert (root / "alpha.safetensors").read_bytes() == b"alpha-data"
-    assert (root / "beta.safetensors").read_bytes() == b"beta-data"
+    service = await PendingDeleteService.get_instance()
+    expired_id = await _stage_simple(service, root, "expired")
+    fresh_id = await _stage_simple(service, root, "fresh")
+
+    manifest_path = root / PENDING_DELETE_DIR_NAME / expired_id / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["expires_at"] = int(time.time()) - 10
+    manifest_path.write_text(json.dumps(manifest))
+
+    await service.purge_expired()
+
     staging = root / PENDING_DELETE_DIR_NAME
-    assert not staging.exists() or not any(staging.iterdir())
+    assert staging.is_dir()
+    assert not (staging / expired_id).exists()
+    assert (staging / fresh_id).exists()
+
+
+async def test_n_empty_manifestless_batch_is_dropped_not_quarantined(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A crash between makedirs and the manifest leaves nothing to preserve."""
+    root = tmp_path / "loras"
+    root.mkdir()
+    staging = root / PENDING_DELETE_DIR_NAME
+    (staging / "batch1").mkdir(parents=True)
+    await _register_model_root(monkeypatch, lora_roots=[root])
+
+    service = await PendingDeleteService.get_instance()
+    await service.purge_expired(scan_roots=True)
+
+    assert not staging.exists()

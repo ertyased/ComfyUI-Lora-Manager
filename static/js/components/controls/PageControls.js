@@ -4,7 +4,11 @@ import { getStorageItem, setStorageItem, removeStorageItem, getSessionItem, setS
 import { showToast, openCivitaiByMetadata } from '../../utils/uiHelpers.js';
 import { performModelUpdateCheck } from '../../utils/updateCheckHelpers.js';
 import { sidebarManager } from '../SidebarManager.js';
+import { getModelApiClient } from '../../api/modelApiFactory.js';
 import { initSortDropdown, applySortToSelect, randomizeSortValue } from './SortDropdown.js';
+import { initModelTypeDropdown } from './ModelTypeDropdown.js';
+import { renderScanScopeMenu, resolveScanScopeTarget } from './ScanScopeMenu.js';
+import { handleActionShortcut as runActionShortcut, registerActionShortcuts } from './ActionShortcuts.js';
 
 /**
  * PageControls class - Unified control management for model pages
@@ -81,7 +85,18 @@ export class PageControls {
      * @param {Object} api - API methods for the page
      */
     registerAPI(api) {
-        this.api = api;
+        this.api = {
+            ...api,
+            // These two are identical for every page and must stay in sync with
+            // the scan API: the refresh scope menu reads the root list, and a
+            // scoped refresh has to pass `roots` through. They are defined here
+            // rather than in each page facade so a page cannot silently drop
+            // them (which is exactly how the scope menu ended up empty).
+            fetchModelRoots: async () => getModelApiClient().fetchModelRoots(),
+            // Forward the exact arguments: an unscoped refresh must keep calling
+            // the client with a single argument.
+            refreshModels: async (...args) => getModelApiClient().refreshModels(...args),
+        };
         console.log(`API methods registered for ${this.pageType} page`);
         
         // Initialize sidebar manager after API is registered
@@ -125,6 +140,10 @@ export class PageControls {
                 await this.resetAndReload();
             });
         }
+
+        // Model type quick-switch dropdown (loras / checkpoints / other pages;
+        // hides itself when the page has a single sub-type)
+        initModelTypeDropdown(this.pageType);
         
         // Refresh button handler
         const refreshBtn = document.querySelector('[data-action="refresh"]');
@@ -146,6 +165,26 @@ export class PageControls {
 
         // Page-specific event listeners
         this.initPageSpecificListeners();
+
+        // Keyboard shortcuts for the actions toolbar (R / D)
+        this.registerKeyboardShortcuts();
+    }
+
+    /**
+     * Register keyboard shortcuts for the actions toolbar buttons
+     * (R = refresh, D = download)
+     */
+    registerKeyboardShortcuts() {
+        registerActionShortcuts();
+    }
+
+    /**
+     * Handle a keydown event for the actions toolbar shortcuts
+     * @param {KeyboardEvent} e
+     * @returns {boolean} True when the event was handled and propagation should stop
+     */
+    handleActionShortcut(e) {
+        return runActionShortcut(e);
     }
 
     initExcludedViewControls() {
@@ -176,7 +215,10 @@ export class PageControls {
                 });
                 
                 // Toggle current dropdown
-                dropdownGroup.classList.toggle('active');
+                const isOpen = dropdownGroup.classList.toggle('active');
+                if (isOpen) {
+                    this.loadScanScopeMenu();
+                }
             });
         });
         
@@ -187,6 +229,21 @@ export class PageControls {
                 e.stopPropagation();
                 this.refreshModels(true);
                 // Close the dropdown
+                document.querySelector('.dropdown-group.active')?.classList.remove('active');
+            });
+        }
+
+        // Per-root scan rows are rendered dynamically, so they are wired by
+        // delegation instead of a direct querySelector per item.
+        const scopeMenu = document.getElementById('refreshScopeMenu');
+        if (scopeMenu) {
+            scopeMenu.addEventListener('click', (e) => {
+                const item = e.target.closest('[data-action="scan-root"]');
+                if (!item) {
+                    return;
+                }
+                e.stopPropagation();
+                this.handleScanRootSelection(item);
                 document.querySelector('.dropdown-group.active')?.classList.remove('active');
             });
         }
@@ -207,6 +264,55 @@ export class PageControls {
                 });
             }
         });
+    }
+
+    /**
+     * Render the per-root scan entries of the refresh dropdown.
+     *
+     * Roots come from the backend (label, model count, reachability) so the menu
+     * always names a root exactly like the scan progress line does. The list is
+     * cached until the next scan finishes.
+     */
+    async loadScanScopeMenu() {
+        const menu = document.getElementById('refreshScopeMenu');
+        if (!menu || typeof this.api?.fetchModelRoots !== 'function') {
+            return;
+        }
+
+        if (this._scanScopeDetails) {
+            this.renderScanScopeMenu(this._scanScopeDetails);
+            return;
+        }
+        if (this._scanScopeLoading) {
+            return;
+        }
+
+        this._scanScopeLoading = true;
+        try {
+            const payload = await this.api.fetchModelRoots();
+            const details = Array.isArray(payload?.root_details) ? payload.root_details : [];
+            this._scanScopeDetails = details;
+            renderScanScopeMenu(menu, details);
+        } catch (error) {
+            console.error('Error loading model roots:', error);
+            menu.innerHTML = '';
+        } finally {
+            this._scanScopeLoading = false;
+        }
+    }
+
+    handleScanRootSelection(item) {
+        const { rootPath, label, offline } = resolveScanScopeTarget(item);
+        if (!rootPath) {
+            return;
+        }
+        if (offline) {
+            // showToast(key, params, type): the sentence must NOT be passed here,
+            // it used to land in the `type` slot and produced an unstyled toast.
+            showToast('toast.api.scanRootUnreachable', { scope: label }, 'info');
+            return;
+        }
+        this.refreshModels(false, { roots: [rootPath] });
     }
 
     async handleCheckModelUpdates(menuItem) {
@@ -425,14 +531,27 @@ export class PageControls {
      * Refresh models list
      * @param {boolean} fullRebuild - Whether to perform a full rebuild
      */
-    async refreshModels(fullRebuild = false) {
+    async refreshModels(fullRebuild = false, { roots = null, folder = null } = {}) {
         if (!this.api) {
             console.error('API methods not registered');
             return;
         }
 
+        // Root labels / reachability may have changed with the scan, and the
+        // model counts definitely did.
+        this._scanScopeDetails = null;
+        const scopedRoots = Array.isArray(roots) ? roots.filter(Boolean) : [];
+        const scopedFolder = typeof folder === 'string' && folder ? folder : null;
+
         try {
-            await this.api.refreshModels(fullRebuild);
+            if (scopedRoots.length || scopedFolder) {
+                await this.api.refreshModels(fullRebuild, {
+                    ...(scopedRoots.length ? { roots: scopedRoots } : {}),
+                    ...(scopedFolder ? { folder: scopedFolder } : {}),
+                });
+            } else {
+                await this.api.refreshModels(fullRebuild);
+            }
             
             // Refresh sidebar after rebuild
             if (this.sidebarManager) {
@@ -538,6 +657,134 @@ export class PageControls {
     }
 
     /**
+     * Session key holding the folder filter that View Local Versions suspended.
+     * Page-scoped: a filter suspended on one model page has to come back on that
+     * page, even when the user leaves it mid-view.
+     */
+    _vlmPrevFolderKey() {
+        return `vlm_prev_folder_${this.pageType}`;
+    }
+
+    /**
+     * Whether the View Local Versions filter belongs to this page.
+     */
+    isVlmActive() {
+        const vlmModelId = getSessionItem('vlm_model_id');
+        const vlmPageType = getSessionItem('vlm_page_type');
+        return Boolean(vlmModelId) && vlmPageType === this.pageType;
+    }
+
+    /**
+     * Suspend the folder filter for View Local Versions.
+     *
+     * VLM lists every local version of one model, and versions commonly live in
+     * different folders (auto-organize and manual moves both split them). Keeping
+     * the browsing folder would silently hide the others, so remember it and show
+     * the root selection while the filter is active. Clearing the filter puts the
+     * user back where they were.
+     */
+    _suspendVlmFolderFilter() {
+        const key = this._vlmPrevFolderKey();
+        if (getSessionItem(key)) {
+            // Already suspended (page refresh, or VLM triggered twice): keep the
+            // folder the user actually came from instead of overwriting it.
+            return;
+        }
+        const previousFolder = this.pageState.activeFolder;
+        setSessionItem(key, {
+            folder: previousFolder === undefined ? null : previousFolder,
+        });
+        this._applyFolderFilter(null);
+    }
+
+    /**
+     * Restore the folder filter that View Local Versions suspended.
+     */
+    _restoreVlmFolderFilter() {
+        const key = this._vlmPrevFolderKey();
+        const saved = getSessionItem(key);
+        removeSessionItem(key);
+        if (!saved || typeof saved !== 'object') {
+            return;
+        }
+        this._applyFolderFilter(typeof saved.folder === 'string' ? saved.folder : null);
+    }
+
+    /**
+     * Hand a suspended folder back to the page that owns it.
+     *
+     * VLM state lives in sessionStorage and survives a full page load: when the
+     * user opens another model page while the filter is active, that page clears
+     * the stale filter and the folder filter must come back for the page it was
+     * suspended on.
+     */
+    _restoreForeignVlmFolder(pageType) {
+        if (!pageType) {
+            return;
+        }
+        const key = `vlm_prev_folder_${pageType}`;
+        const saved = getSessionItem(key);
+        removeSessionItem(key);
+        if (!saved || typeof saved !== 'object') {
+            return;
+        }
+        setStorageItem(
+            `${pageType}_activeFolder`,
+            typeof saved.folder === 'string' ? saved.folder : null
+        );
+    }
+
+    /**
+     * Apply a folder filter to page state, storage and the sidebar selection.
+     * `null` means no folder filter at all; `''` means the library root.
+     */
+    _applyFolderFilter(folder) {
+        this.pageState.activeFolder = folder;
+        setStorageItem(`${this.pageType}_activeFolder`, folder);
+        if (typeof this.sidebarManager?.applyFolderSelection === 'function') {
+            this.sidebarManager.applyFolderSelection(folder);
+        }
+    }
+
+    /**
+     * Drop the View Local Versions filter and restore what it suspended
+     * (folder filter and sort order). The caller reloads the listing.
+     */
+    clearVlmFilterState() {
+        removeSessionItem('vlm_model_id');
+        removeSessionItem('vlm_model_name');
+        removeSessionItem('vlm_base_model');
+        removeSessionItem('vlm_page_type');
+        this._restoreVlmFolderFilter();
+        this._restoreSortAfterVlm();
+        const indicator = document.getElementById('customFilterIndicator');
+        if (indicator) {
+            indicator.classList.add('hidden');
+        }
+    }
+
+    /**
+     * Leave View Local Versions because the user navigated elsewhere (e.g. picked
+     * a folder in the sidebar). The suspended folder is dropped instead of
+     * restored: the navigation decides which folder applies next.
+     */
+    exitVlmForNavigation() {
+        if (!this.isVlmActive()) {
+            return;
+        }
+        removeSessionItem('vlm_model_id');
+        removeSessionItem('vlm_model_name');
+        removeSessionItem('vlm_base_model');
+        removeSessionItem('vlm_page_type');
+        removeSessionItem(this._vlmPrevFolderKey());
+        this._restoreSortAfterVlm();
+        const indicator = document.getElementById('customFilterIndicator');
+        if (indicator) {
+            indicator.classList.add('hidden');
+        }
+    }
+
+    /**
      * Trigger View Local Versions without page reload
      * Sets sessionStorage and reloads data via the API.
      */
@@ -550,6 +797,11 @@ export class PageControls {
             setSessionItem('vlm_base_model', baseModel);
         } else {
             removeSessionItem('vlm_base_model');
+        }
+        // VLM is library-wide: drop the browsing folder before reloading so the
+        // listing, the sidebar selection and the stored filter agree.
+        if (targetPageType === this.pageType) {
+            this._suspendVlmFolderFilter();
         }
         // Save current sort preference so it can be restored when VLM is cleared
         setSessionItem('vlm_prev_sort', this.pageState.sortBy);
@@ -605,7 +857,9 @@ export class PageControls {
 
         // Only show VLM indicator when it belongs to the current page type
         if (vlmModelId && vlmPageType !== this.pageType) {
-            // Stale VLM data from a different page — clean up
+            // Stale VLM data from a different page — clean up, and hand the
+            // suspended folder back to the page that owns it.
+            this._restoreForeignVlmFolder(vlmPageType);
             removeSessionItem('vlm_model_id');
             removeSessionItem('vlm_model_name');
             removeSessionItem('vlm_base_model');
@@ -620,7 +874,9 @@ export class PageControls {
         const vlmBaseModel = getSessionItem('vlm_base_model');
 
         if (vlmModelId && vlmModelName) {
-            // VLM is active — inject sort option, disable dropdown, show indicator
+            // VLM is active — inject sort option, disable dropdown, show indicator.
+            // The folder filter stays suspended (also across a page refresh).
+            this._suspendVlmFolderFilter();
             this._addVlmSortOption();
             if (sortSelect) {
                 sortSelect.value = 'version_id:desc';
@@ -653,20 +909,9 @@ export class PageControls {
      */
     async clearCustomFilter() {
         // Check for View Local Versions filter first
-        const vlmModelId = getSessionItem('vlm_model_id');
-        if (vlmModelId) {
-            removeSessionItem('vlm_model_id');
-            removeSessionItem('vlm_model_name');
-            removeSessionItem('vlm_base_model');
-            removeSessionItem('vlm_page_type');
-
-            this._restoreSortAfterVlm();
-
-            // Hide the indicator
-            const indicator = document.getElementById('customFilterIndicator');
-            if (indicator) {
-                indicator.classList.add('hidden');
-            }
+        if (this.isVlmActive()) {
+            // Drop the filter and restore the folder/sort it suspended
+            this.clearVlmFilterState();
 
             // Reload data via API (no page reload)
             await this.resetAndReload(true);
@@ -859,6 +1104,16 @@ export class PageControls {
                 element.classList.toggle('hidden', isExcludedView);
             });
         });
+
+        // The model-type dropdown decides its own initial visibility: it stays
+        // hidden when the page has a single sub-type (see ModelTypeDropdown.js).
+        // Un-hiding it here unconditionally would surface an empty, unwired
+        // trigger (just the caret) on single-type pages such as Checkpoints.
+        const modelTypeDropdown = document.getElementById('modelTypeDropdown');
+        if (modelTypeDropdown) {
+            const isAvailable = modelTypeDropdown.dataset.modelTypeAvailable === '1';
+            modelTypeDropdown.classList.toggle('hidden', isExcludedView || !isAvailable);
+        }
 
         if (customFilterIndicator && isExcludedView) {
             customFilterIndicator.classList.add('hidden');

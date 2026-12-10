@@ -25,11 +25,15 @@ class FlexibleOptionalInputType(dict[str, Any]):
     This should be forwards compatible unless more changes occur in the PR.
     """
 
-    def __init__(self, type):
-        super().__init__()
+    def __init__(self, type, explicit_inputs=None):
+        super().__init__(explicit_inputs or {})
         self.type = type
 
     def __getitem__(self, key):
+        # Explicit declarations (a typed FLOATS socket, a combo widget) keep
+        # their own type; every other name is still accepted as any type.
+        if super().__contains__(key):
+            return super().__getitem__(key)
         return (self.type,)
 
     def __contains__(self, key):
@@ -47,6 +51,8 @@ import sys
 import asyncio
 import folder_paths  # pyright: ignore[reportMissingImports]
 
+from ..utils.lora_block_weight import parse_lbw_syntax
+
 logger = logging.getLogger(__name__)
 
 
@@ -56,6 +62,23 @@ def get_lora_syntax_format():
         return get_settings_manager().get("lora_syntax_format", "legacy")
     except Exception:
         return "legacy"
+
+
+def get_anima_lora_remap_mode() -> str:
+    """Return the Anima LoRA block remap mode: ``warn``, ``skip`` or ``off``."""
+    try:
+        from ..services.settings_manager import (
+            ANIMA_LORA_REMAP_DEFAULT_MODE,
+            get_settings_manager,
+            normalize_anima_lora_remap_mode,
+        )
+        value = get_settings_manager().get(
+            "anima_lora_block_remap", ANIMA_LORA_REMAP_DEFAULT_MODE
+        )
+    except Exception:
+        return "warn"
+
+    return normalize_anima_lora_remap_mode(value)
 
 
 def apply_lora_syntax_format(name):
@@ -78,10 +101,10 @@ def extract_lora_name(lora_path):
 def parse_lora_syntax(text: str) -> list[dict[str, Any]]:
     """Parse <lora:name:strength> syntax from text input into a list of dicts.
 
-    Each entry contains: name, model_strength, clip_strength.
-    Supports both ``<lora:name:strength>`` and ``<lora:name:model_strength:clip_strength>``.
+    Each entry contains: name, model_strength, clip_strength, and optional LBW.
+    Supports model/CLIP strengths followed by an optional ``LBW=...`` field.
     """
-    pattern = r"<lora:([^:>]+):([^:>]+)(?::([^:>]+))?>"
+    pattern = r"<lora:([^:>]+):([^:>]+)(?::([-\d.]+))?(?::(LBW=[^>]+))?>"
     matches = re.findall(pattern, text, re.IGNORECASE)
     loras = []
     for match in matches:
@@ -90,6 +113,7 @@ def parse_lora_syntax(text: str) -> list[dict[str, Any]]:
             "name": match[0],
             "model_strength": model_strength,
             "clip_strength": float(match[2]) if match[2] else model_strength,
+            "lbw": parse_lbw_syntax(match[3]),
         })
     return loras
 
@@ -156,7 +180,7 @@ def _find_missing_loras(names: list[str]) -> list[str]:
 
         lookup = {}
         basename_candidates = {}
-        for item in cache.raw_data:
+        for item in list(cache.raw_data):
             file_path = item.get("file_path")
             if not file_path:
                 continue
@@ -261,6 +285,36 @@ def validate_lora_entries(kwargs):
     if not missing:
         return None
     return "Missing LoRA(s) in local library: " + ", ".join(missing)
+
+
+def validate_loader_model_name(model_name):
+    """Validate a checkpoint/unet loader node's model name against the cache.
+
+    Used by the loader nodes' ``VALIDATE_INPUTS`` so ComfyUI skips its strict
+    "value not in list" check for the model combo (declared inputs bypass it)
+    and this helper decides instead. The combo list is forward-slashed on
+    every platform, but Windows workflows saved before the forward-slash
+    paths fix carry backslash-spelled names ("dir\\model.safetensors"), so
+    the name is separator-normalized before the cache lookup.
+
+    Returns:
+        None when the name resolves to an indexed model, the input is wired
+        (non-string), or validation cannot run (scanner not ready); otherwise
+        a descriptive error string. Verification failures are treated as
+        valid so queueing is never blocked by validation machinery itself.
+    """
+    if not isinstance(model_name, str) or not model_name:
+        return None
+    try:
+        from ..utils.utils import get_checkpoint_info_absolute
+
+        _, metadata = get_checkpoint_info_absolute(model_name.replace("\\", "/"))
+    except Exception:
+        logger.exception("Failed to validate loader model name")
+        return None
+    if metadata is None:
+        return f"Model '{model_name}' not found in LoRA Manager cache."
+    return None
 
 
 def load_state_dict_in_safetensors(path, device="cpu", filter_prefix=""):

@@ -1,5 +1,6 @@
 import { translate } from '../utils/i18nHelpers.js';
 import { formatFileSize } from '../utils/formatters.js';
+import { getModelSource } from '../utils/modelSourceHelpers.js';
 
 // Loading management
 export class LoadingManager {
@@ -12,8 +13,11 @@ export class LoadingManager {
         this._initialized = false;
         this.overlay = null;
         this.loadingContent = null;
+        this.spinner = null;
         this.progressBar = null;
+        this.progressPercent = null;
         this.statusText = null;
+        this.etaText = null;
         this.cancelButton = null;
         this.onCancelCallback = null;
         this.detailsContainer = null;
@@ -40,6 +44,7 @@ export class LoadingManager {
             this.overlay.appendChild(this.loadingContent);
         }
 
+        this.spinner = this.loadingContent.querySelector('.loading-spinner');
         this.progressBar = this.loadingContent.querySelector('.progress-bar');
         if (!this.progressBar) {
             this.progressBar = document.createElement('div');
@@ -52,11 +57,28 @@ export class LoadingManager {
             this.loadingContent.appendChild(this.progressBar);
         }
 
+        this.progressPercent = this.loadingContent.querySelector('.loading-progress-percent');
+        if (!this.progressPercent) {
+            this.progressPercent = document.createElement('span');
+            this.progressPercent.className = 'loading-progress-percent';
+            this.progressPercent.hidden = true;
+            const progressContainer = this.progressBar.closest('.progress-container');
+            (progressContainer || this.progressBar).insertAdjacentElement('afterend', this.progressPercent);
+        }
+
         this.statusText = this.loadingContent.querySelector('.loading-status');
         if (!this.statusText) {
             this.statusText = document.createElement('div');
             this.statusText.className = 'loading-status';
             this.loadingContent.appendChild(this.statusText);
+        }
+
+        this.etaText = this.loadingContent.querySelector('.loading-eta');
+        if (!this.etaText) {
+            this.etaText = document.createElement('div');
+            this.etaText.className = 'loading-eta';
+            this.etaText.hidden = true;
+            this.loadingContent.appendChild(this.etaText);
         }
 
         this.cancelButton = this.loadingContent.querySelector('.loading-cancel');
@@ -97,15 +119,30 @@ export class LoadingManager {
         this.removeDetailsContainer();
     }
 
-    setProgress(percent) {
+    setProgress(percent, { showPercent = false } = {}) {
         if (!this._initialized) return;
         this.progressBar.style.width = `${percent}%`;
         this.progressBar.setAttribute('aria-valuenow', percent);
+        this.progressPercent.hidden = !showPercent;
+        this.progressPercent.textContent = showPercent ? `${Math.round(percent)}%` : '';
     }
 
-    setStatus(message) {
+    setIndeterminate(isIndeterminate) {
+        if (!this._initialized) return;
+        if (this.spinner) {
+            this.spinner.style.display = isIndeterminate ? '' : 'none';
+        }
+        this.progressBar.style.display = isIndeterminate ? 'none' : 'block';
+        if (isIndeterminate) {
+            this.progressPercent.hidden = true;
+        }
+    }
+
+    setStatus(message, eta = '') {
         if (!this._initialized) return;
         this.statusText.textContent = message;
+        this.etaText.textContent = eta;
+        this.etaText.hidden = !eta;
     }
 
     reset() {
@@ -114,6 +151,9 @@ export class LoadingManager {
         this.setStatus('');
         this.removeDetailsContainer();
         this.hideCancelButton();
+        if (this.spinner) {
+            this.spinner.style.display = '';
+        }
         this.progressBar.style.display = 'block';
     }
 
@@ -278,6 +318,35 @@ export class LoadingManager {
             }
         };
 
+        /**
+         * Describe a post-transfer stage in the status line.
+         *
+         * The byte counter stops as soon as the last byte lands, but the
+         * backend still hashes the file and reads the model site's API. Naming
+         * that work is what stops the bar looking frozen at 100%.
+         */
+        const describeMetadataStage = (stage, platform) => {
+            if (stage === 'indexing') {
+                return translate(
+                    'modals.download.progress.indexingFile',
+                    {},
+                    'Reading model file...'
+                );
+            }
+            const label = getModelSource(platform)?.label || platform || '';
+            return label
+                ? translate(
+                    'modals.download.progress.fetchingSourceMetadata',
+                    { source: label },
+                    `Fetching metadata from ${label}...`
+                )
+                : translate(
+                    'modals.download.progress.fetchingMetadata',
+                    {},
+                    'Fetching metadata...'
+                );
+        };
+
         // Initialize transfer stats with empty data
         updateTransferStats();
 
@@ -285,19 +354,62 @@ export class LoadingManager {
             this.loadingContent.appendChild(this.cancelButton);
         }
 
-        // Return update function
-        return (currentProgress, currentIndex = 0, currentName = '', metrics = {}) => {
+        /**
+         * Update the progress UI.
+         *
+         * @param {number} currentProgress Percentage of the current item.
+         * @param {number} [currentIndex] Items finished so far.
+         * @param {string} [currentName] File being processed.
+         * @param {object} [metrics] Byte counters; only meaningful while
+         *   transferring.
+         * @param {object} [phase] `{ phase: 'metadata', stage, platform }` once
+         *   the transfer has finished, so the UI can show what is still running
+         *   instead of a 0 B/s speed.
+         */
+        return (
+            currentProgress,
+            currentIndex = 0,
+            currentName = '',
+            metrics = {},
+            phase = null
+        ) => {
+            const isMetadata = phase?.phase === 'metadata';
+
             // Update current item progress
             currentItemProgress.style.width = `${currentProgress}%`;
             currentItemPercent.textContent = `${Math.floor(currentProgress)}%`;
+            currentItemProgress.classList.toggle('is-indeterminate', isMetadata);
 
             // Update current item label if name provided
             if (currentName) {
-                currentItemLabel.textContent = translate(
-                    'modals.download.progress.downloading',
-                    { name: currentName },
-                    `Downloading: ${currentName}`
+                currentItemLabel.textContent = isMetadata
+                    ? translate(
+                        'modals.download.progress.metadata',
+                        { name: currentName },
+                        `Metadata: ${currentName}`
+                    )
+                    : translate(
+                        'modals.download.progress.downloading',
+                        { name: currentName },
+                        `Downloading: ${currentName}`
+                    );
+            }
+
+            // No bytes are moving any more, so report the stage instead of a
+            // rate that has dropped to zero.
+            if (isMetadata) {
+                updateTransferStats({ bytesDownloaded: metrics.bytesDownloaded, totalBytes: metrics.totalBytes });
+                const stageText = describeMetadataStage(phase.stage, phase.platform);
+                speedDetail.textContent = stageText;
+                // Keep the batch position visible; the status line is the one
+                // place a caller also writes to.
+                this.setStatus(
+                    totalItems > 1
+                        ? `${Math.min(currentIndex + 1, totalItems)}/${totalItems}: ${stageText}`
+                        : stageText
                 );
+            } else {
+                updateTransferStats(metrics);
             }
 
             // Update overall label if multiple items
@@ -311,8 +423,6 @@ export class LoadingManager {
                 // Single item, just update main progress
                 this.setProgress(currentProgress);
             }
-
-            updateTransferStats(metrics);
         };
     }
 

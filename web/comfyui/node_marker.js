@@ -7,6 +7,10 @@ import { app } from "../../scripts/app.js";
 // Roles are stored in ``node.properties.lm_marker_role`` and automatically
 // persist with the workflow JSON.
 //
+// A separate "Exclude from Send Targets" toggle stores
+// ``node.properties.lm_exclude_send``: such nodes never appear as send
+// targets, regardless of capabilities or markers.
+//
 // Two categories:
 //   send_* – consumed by the standalone UI's "Send to Workflow" feature
 //   meta_* – consumed by the metadata processor to override heuristic inference
@@ -24,6 +28,10 @@ const SEND_ROLES = {
   send_gen_params: {
     label: "Send Gen Params Target",
     emoji: "\uD83D\uDD27",
+  },
+  send_image_target: {
+    label: "Send Image Target",
+    emoji: "\uD83D\uDDBC\uFE0F",
   },
 };
 
@@ -80,7 +88,7 @@ function clearMarker(node) {
   // Restore original title: prefer stripping emoji from current title
   // (captures user renames after marking), fall back to saved original.
   const cleaned = node.title?.replace(
-    /^(\u2709\uFE0F?|\u2699\uFE0F?|\uD83D\uDCDD|\uD83C\uDF9B\uFE0F?|\uD83D\uDD27|\uD83D\uDCA1)\s*/,
+    /^(\u2709\uFE0F?|\u2699\uFE0F?|\uD83D\uDCDD|\uD83C\uDF9B\uFE0F?|\uD83D\uDD27|\uD83D\uDDBC\uFE0F?|\uD83D\uDCA1)\s*/,
     ''
   );
   if (cleaned && cleaned !== node.title) {
@@ -102,6 +110,27 @@ function clearMarker(node) {
 function triggerRegistryRefresh() {
   // workflow_registry.js listens for this event to re-scan the graph.
   window.dispatchEvent(new CustomEvent("lm_marker_changed"));
+}
+
+// ---- Send-target exclusion toggle -------------------------------------------
+
+function isExcludedFromSend(node) {
+  return node?.properties?.lm_exclude_send === true;
+}
+
+function toggleExcludeFromSend(node) {
+  if (!node) return;
+  node.properties = node.properties || {};
+  if (node.properties.lm_exclude_send) {
+    delete node.properties.lm_exclude_send;
+  } else {
+    node.properties.lm_exclude_send = true;
+  }
+
+  if (typeof node.setDirtyCanvas === "function") {
+    node.setDirtyCanvas(true, true);
+  }
+  triggerRegistryRefresh();
 }
 
 // ---- Submenu builder --------------------------------------------------------
@@ -137,6 +166,7 @@ function buildSubmenuOptions(node) {
 }
 
 function buildMenuItems(node) {
+  const excluded = isExcludedFromSend(node);
   return [
     null,
     {
@@ -145,6 +175,10 @@ function buildMenuItems(node) {
       submenu: {
         options: buildSubmenuOptions(node),
       },
+    },
+    {
+      content: `${excluded ? "\u2713 " : ""}\uD83D\uDEAB Exclude from Send Targets`,
+      callback: () => toggleExcludeFromSend(node),
     },
   ];
 }

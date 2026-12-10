@@ -1,3 +1,5 @@
+import logging
+import os
 import types
 
 import pytest
@@ -82,7 +84,7 @@ def test_lora_loader_formats_widget_lora_names_with_colons(monkeypatch):
         },
     )
 
-    assert trigger_words == "demo:variant_trigger,, demo:single_trigger"
+    assert trigger_words == "demo:variant_trigger, demo:single_trigger"
     assert loaded_loras == "<lora:demo:variant:0.75:0.5> <lora:demo:single:0.3>"
 
 
@@ -111,7 +113,7 @@ def test_lora_loader_flux_model_uses_flux_helper(monkeypatch):
     )
 
     assert calls == [("stack_lora.safetensors", 0.4), ("/abs/widget_lora.safetensors", 0.8)]
-    assert trigger_words == "stack_lora_trigger,, widget_lora_trigger"
+    assert trigger_words == "stack_lora_trigger, widget_lora_trigger"
     assert loaded_loras == "<lora:stack_lora:0.4> <lora:widget_lora:0.8>"
 
 
@@ -147,7 +149,7 @@ def test_lora_loader_qwen_model_batches_loras(monkeypatch):
         ("/abs/stack_qwen.safetensors", 0.6),
         ("/abs/widget_qwen.safetensors", 0.9),
     ]
-    assert trigger_words == "stack_qwen_trigger,, widget_qwen_trigger"
+    assert trigger_words == "stack_qwen_trigger, widget_qwen_trigger"
     assert loaded_loras == "<lora:stack_qwen:0.6> <lora:widget_qwen:0.9>"
 
 
@@ -174,8 +176,73 @@ def test_lora_text_loader_qwen_batches_text_and_stack(monkeypatch):
     )
 
     assert batched_calls == [[("/abs/stack_qwen.safetensors", 0.6), ("/abs/text_qwen.safetensors", 1.2)]]
-    assert trigger_words == "stack_qwen_trigger,, text_qwen_trigger"
+    assert trigger_words == "stack_qwen_trigger, text_qwen_trigger"
     assert loaded_loras == "<lora:stack_qwen:0.6> <lora:text_qwen:1.2>"
+
+
+def test_lora_text_loader_warns_on_duplicate_path_but_loads_both(monkeypatch, caplog):
+    loader = LoraTextLoaderLM()
+    model = _Model(object())
+    clip = object()
+
+    monkeypatch.setattr(
+        "py.nodes.lora_loader.get_lora_info_absolute",
+        lambda name: ("/abs/same.safetensors", ["same_trigger"]),
+    )
+
+    load_calls = []
+
+    def mock_load_torch_file(path, safe_load=True):
+        load_calls.append(path)
+        return {"path": path}
+
+    monkeypatch.setattr("comfy.utils.load_torch_file", mock_load_torch_file)
+    monkeypatch.setattr(
+        "comfy.sd.load_lora_for_models",
+        lambda model_arg, clip_arg, lora_arg, model_strength, clip_strength: (model_arg, clip_arg),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="py.nodes.lora_loader"):
+        _, _, trigger_words, loaded_loras = loader.load_loras_from_text(
+            model,
+            "<lora:same:1.0>",
+            clip=clip,
+            lora_stack=[("same.safetensors", 1.0, 1.0)],
+        )
+
+    assert load_calls == ["/abs/same.safetensors", "/abs/same.safetensors"]
+    assert trigger_words == "same_trigger, same_trigger"
+    assert loaded_loras == "<lora:same:1.0> <lora:same:1.0>"
+    assert "appears 2 times" in caplog.text
+    assert "/abs/same.safetensors" in caplog.text
+
+
+def test_lora_loader_does_not_warn_for_same_basename_in_different_folders(monkeypatch, caplog):
+    loader = LoraLoaderLM()
+    model = _Model(object())
+
+    def resolve(name):
+        if os.path.isabs(name):
+            return name, []
+        return f"/abs/b/{name}.safetensors", []
+
+    monkeypatch.setattr("py.nodes.lora_loader.get_lora_info_absolute", resolve)
+    monkeypatch.setattr("comfy.utils.load_torch_file", lambda path, safe_load=True: {"path": path})
+    monkeypatch.setattr(
+        "comfy.sd.load_lora_for_models",
+        lambda model_arg, clip_arg, lora_arg, model_strength, clip_strength: (model_arg, clip_arg),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="py.nodes.lora_loader"):
+        _, _, _, loaded_loras = loader.load_loras(
+            model,
+            "",
+            lora_stack=[("/abs/a/same.safetensors", 1.0, 1.0)],
+            loras={"__value__": [{"active": True, "name": "same", "strength": 1.0}]},
+        )
+
+    assert loaded_loras == "<lora:same:1.0> <lora:same:1.0>"
+    assert "appears 2 times" not in caplog.text
 
 
 def test_lora_loader_qwen_model_raises_clear_error_when_helper_import_fails(monkeypatch):
@@ -197,5 +264,75 @@ def test_lora_loader_qwen_model_raises_clear_error_when_helper_import_fails(monk
         loader.load_loras(
             qwen_model,
             "",
+            [],
             lora_stack=[("stack_qwen.safetensors", 0.6, 0.1)],
+        )
+
+
+def test_stack_entry_keeps_resolved_absolute_path(monkeypatch):
+    from py.nodes.lora_loader import _collect_stack_entries
+
+    seen = []
+
+    def resolve(name):
+        seen.append(name)
+        return name, ["trigger"]
+
+    monkeypatch.setattr("py.nodes.lora_loader.get_lora_info_absolute", resolve)
+    result = _collect_stack_entries([("/models/b/same.safetensors", .7, .3)])
+    assert seen == ["/models/b/same.safetensors"]
+    assert result[0]["absolute_path"] == "/models/b/same.safetensors"
+    assert result[0]["clip_strength"] == .3
+
+
+def test_lbw_entry_uses_block_loader_without_changing_loaded_loras_syntax(monkeypatch):
+    loader = LoraLoaderLM()
+    model = _Model(object())
+    monkeypatch.setattr(
+        "py.nodes.lora_loader.get_lora_info_absolute",
+        lambda name: (f"/abs/{name}.safetensors", []),
+    )
+    monkeypatch.setattr("comfy.utils.load_torch_file", lambda path, safe_load=True: {})
+    monkeypatch.setattr("py.nodes.lora_loader.get_anima_lora_remap_mode", lambda: "off")
+    calls = []
+
+    def load_blocks(model_arg, clip_arg, lora_arg, model_strength, clip_strength, config):
+        calls.append((model_strength, clip_strength, config))
+        return model_arg, clip_arg
+
+    monkeypatch.setattr("py.nodes.lora_loader.load_lora_with_block_weights", load_blocks)
+    monkeypatch.setattr(
+        "comfy.sd.load_lora_for_models",
+        lambda *_args: pytest.fail("active LBW must not use the ordinary loader"),
+    )
+    config = {"enabled": True, "weights": {"IN04": 0.5}}
+
+    _, _, _, loaded_loras = loader.load_loras(
+        model,
+        "",
+        loras=[{"active": True, "name": "demo", "strength": 0.8, "lbw": config}],
+    )
+
+    assert calls == [(0.8, 0.8, config)]
+    assert loaded_loras == "<lora:demo:0.8>"
+
+
+def test_nunchaku_flux_rejects_active_lbw(monkeypatch):
+    flux_model = _Model(type("ComfyFluxWrapper", (), {})())
+    loader = LoraLoaderLM()
+    monkeypatch.setattr(
+        "py.nodes.lora_loader.get_lora_info_absolute",
+        lambda name: (f"/abs/{name}.safetensors", []),
+    )
+
+    with pytest.raises(ValueError, match="not supported with Nunchaku FLUX"):
+        loader.load_loras(
+            flux_model,
+            "",
+            loras=[{
+                "active": True,
+                "name": "demo",
+                "strength": 1,
+                "lbw": {"enabled": True, "weights": {"D00": 0}},
+            }],
         )

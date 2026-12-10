@@ -1,11 +1,13 @@
+import asyncio
 import os
+import sys
 import urllib.parse
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import make_mocked_request
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from py.config import Config
 from py.routes.handlers.preview_handlers import PreviewHandler
@@ -15,6 +17,74 @@ async def test_preview_handler_serves_preview_from_active_library(tmp_path):
     library_root = tmp_path / "library"
     library_root.mkdir()
     preview_file = library_root / "model.webp"
+    preview_file.write_bytes(b"preview")
+
+    config = Config()
+    config.apply_library_settings(
+        {
+            "folder_paths": {
+                "loras": [str(library_root)],
+                "checkpoints": [],
+                "unet": [],
+                "embeddings": [],
+            }
+        }
+    )
+
+    handler = PreviewHandler(config=config)
+    encoded_path = urllib.parse.quote(str(preview_file), safe="")
+    request = make_mocked_request("GET", f"/api/lm/previews?path={encoded_path}")
+
+    response = await handler.serve_preview(request)
+
+    assert isinstance(response, web.FileResponse)
+    assert response.status == 200
+    assert Path(response._path) == preview_file
+
+async def test_preview_handler_preserves_literal_percent_encoding_in_filename(tmp_path):
+    """A filename may literally contain a percent-encoded sequence like ``%20``.
+
+    The query value is already decoded by aiohttp, so the handler must not
+    decode it a second time or ``%20`` becomes a space and the preview 404s.
+
+    See: https://github.com/willmiao/ComfyUI-Lora-Manager/issues/1195
+    """
+    library_root = tmp_path / "library"
+    library_root.mkdir()
+    preview_file = library_root / "Female%20_nude.webp"
+    preview_file.write_bytes(b"preview")
+
+    config = Config()
+    config.apply_library_settings(
+        {
+            "folder_paths": {
+                "loras": [str(library_root)],
+                "checkpoints": [],
+                "unet": [],
+                "embeddings": [],
+            }
+        }
+    )
+
+    handler = PreviewHandler(config=config)
+    encoded_path = urllib.parse.quote(str(preview_file), safe="")
+    request = make_mocked_request("GET", f"/api/lm/previews?path={encoded_path}")
+
+    response = await handler.serve_preview(request)
+
+    assert isinstance(response, web.FileResponse)
+    assert response.status == 200
+    assert Path(response._path) == preview_file
+
+async def test_preview_handler_keeps_literal_encoded_separator_in_filename(tmp_path):
+    """A literal ``%2F`` in a filename must not be decoded into a path separator."""
+    library_root = tmp_path / "library"
+    library_root.mkdir()
+    nested_dir = library_root / "nested"
+    nested_dir.mkdir()
+    other_file = nested_dir / "model.webp"
+    other_file.write_bytes(b"other")
+    preview_file = library_root / "nested%2Fmodel.webp"
     preview_file.write_bytes(b"preview")
 
     config = Config()
@@ -109,8 +179,10 @@ async def test_config_updates_preview_roots_after_switch(tmp_path):
 
     preview_url = config.get_preview_static_url(str(second_preview))
     assert preview_url.startswith("/api/lm/previews?path=")
-    decoded = urllib.parse.unquote(preview_url.split("path=", 1)[1])
+    decoded = urllib.parse.unquote(preview_url.split("path=", 1)[1].split("&", 1)[0])
     assert decoded.replace("\\", "/").endswith("model.webp")
+    # Rewritten previews must get a fresh URL so browsers drop their cached copy
+    assert f"&v={os.stat(str(second_preview)).st_mtime_ns}" in preview_url
 
 
 async def test_preview_handler_allows_custom_recipes_path(tmp_path):
@@ -348,3 +420,105 @@ async def test_deep_symlink_discovered_on_first_access(tmp_path):
 
     # Deep symlink should now be in mappings
     assert normalized_external in config._path_mappings
+
+
+async def test_preview_404_keeps_cache_when_parent_dir_missing(tmp_path):
+    """A preview whose directory is unreachable (drive off) must not clear the
+    cached preview_url: nothing was deleted, the file just cannot be read."""
+    library_root = tmp_path / "library"
+    library_root.mkdir()
+    unreachable_parent = library_root / "gone"
+    preview_path = unreachable_parent / "model.webp"
+
+    config = Config()
+    config.apply_library_settings(
+        {
+            "folder_paths": {
+                "loras": [str(library_root)],
+                "checkpoints": [],
+                "unet": [],
+                "embeddings": [],
+            }
+        }
+    )
+
+    handler = PreviewHandler(config=config)
+    encoded_path = urllib.parse.quote(str(preview_path), safe="")
+    request = make_mocked_request("GET", f"/api/lm/previews?path={encoded_path}")
+
+    with patch.object(handler, "_cleanup_stale_preview_url", new=AsyncMock()) as cleanup:
+        with pytest.raises(web.HTTPNotFound):
+            await handler.serve_preview(request)
+        await asyncio.sleep(0)
+
+    cleanup.assert_not_called()
+
+
+async def test_preview_404_clears_cache_when_file_really_deleted(tmp_path):
+    """A preview deleted from a reachable directory is genuinely stale."""
+    library_root = tmp_path / "library"
+    library_root.mkdir()
+    preview_path = library_root / "model.webp"
+    preview_path.write_bytes(b"preview")
+    preview_path.unlink()
+
+    config = Config()
+    config.apply_library_settings(
+        {
+            "folder_paths": {
+                "loras": [str(library_root)],
+                "checkpoints": [],
+                "unet": [],
+                "embeddings": [],
+            }
+        }
+    )
+
+    handler = PreviewHandler(config=config)
+    encoded_path = urllib.parse.quote(str(preview_path), safe="")
+    request = make_mocked_request("GET", f"/api/lm/previews?path={encoded_path}")
+
+    with patch.object(handler, "_cleanup_stale_preview_url", new=AsyncMock()) as cleanup:
+        with pytest.raises(web.HTTPNotFound):
+            await handler.serve_preview(request)
+        await asyncio.sleep(0)
+
+    cleanup.assert_awaited_once()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only chunked sendfile bypass")
+async def test_preview_chunked_response_serves_ranges_without_sendfile(tmp_path):
+    library_root = tmp_path / "library"
+    library_root.mkdir()
+    payload = bytes(range(256)) * 8192  # 2 MB, several 1 MB chunks
+    (library_root / "clip.mp4").write_bytes(payload)
+
+    config = Config()
+    config.apply_library_settings(
+        {
+            "folder_paths": {
+                "loras": [str(library_root)],
+                "checkpoints": [],
+                "unet": [],
+                "embeddings": [],
+            }
+        }
+    )
+
+    app = web.Application()
+    app.router.add_get("/preview", PreviewHandler(config=config).serve_preview)
+    url = "/preview?path=" + urllib.parse.quote(str(library_root / "clip.mp4"), safe="")
+
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        with patch.object(asyncio.BaseEventLoop, "sendfile", side_effect=AssertionError("native sendfile used")):
+            full = await client.get(url)
+            part = await client.get(url, headers={"Range": "bytes=100-199"})
+
+            assert full.status == 200
+            assert await full.read() == payload
+            assert part.status == 206
+            assert await part.read() == payload[100:200]
+    finally:
+        await client.close()

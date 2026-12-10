@@ -4,7 +4,6 @@
 # import cycles. Breaking them would require an architectural refactor.
 import os
 import platform
-import posixpath
 import threading
 from pathlib import Path
 import folder_paths  # pyright: ignore[reportMissingImports]
@@ -17,10 +16,13 @@ import types as _types
 import time
 
 from .utils.cache_paths import CacheType, get_cache_file_path, get_legacy_cache_paths
+from .utils.constants import (
+    OTHER_MODEL_FOLDER_SUBTYPES,
+)
+from .utils.root_paths import normalize_root_identity
 from .utils.settings_paths import (
     ensure_settings_file,
     get_settings_dir,
-    load_settings_template,
 )
 
 # Use an environment variable to control standalone mode
@@ -31,14 +33,35 @@ standalone_mode = (
 
 logger = logging.getLogger(__name__)
 
+# Saved folder-path keys mapped to the model type whose cache can tell whether a
+# root that is missing right now is still worth keeping (issue #1146). The
+# checkpoint page holds both checkpoints and unet roots.
+_CACHE_MODEL_TYPE_BY_FOLDER_KEY = {
+    "loras": "lora",
+    "checkpoints": "checkpoint",
+    "unet": "checkpoint",
+    "embeddings": "embedding",
+}
 
-def _normalize_root_identity(path: str) -> str:
-    """Normalize a root path for comparisons across slash styles."""
 
-    normalized = posixpath.normpath(path.strip().replace("\\", "/"))
-    if len(normalized) >= 2 and normalized[1] == ":":
-        return normalized.lower()
-    return normalized
+def _append_new_paths(current: List[str], candidates: Iterable[str]) -> List[str]:
+    """Return ``current`` plus any candidate it does not already hold.
+
+    Order is preserved and nothing is ever removed: ``*_roots[0]`` derives the
+    recipes directory and the usage-stats file location, so a mid-session change
+    to the root *order* would move user data.
+    """
+    merged = list(current)
+    seen = {normalize_root_identity(path) for path in merged}
+    for path in candidates:
+        if not isinstance(path, str) or not path.strip():
+            continue
+        identity = normalize_root_identity(path)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        merged.append(path)
+    return merged
 
 
 def _resolve_valid_default_root(
@@ -55,15 +78,15 @@ def _resolve_valid_default_root(
         stripped = path.strip()
         if not stripped:
             continue
-        identity = _normalize_root_identity(stripped)
+        identity = normalize_root_identity(stripped)
         if identity in seen:
             continue
         seen.add(identity)
         fallback_paths.append(stripped)
 
-    allowed = {_normalize_root_identity(path) for path in fallback_paths}
+    allowed = {normalize_root_identity(path) for path in fallback_paths}
 
-    if current and _normalize_root_identity(current) in allowed:
+    if current and normalize_root_identity(current) in allowed:
         return current
 
     if not valid_paths:
@@ -93,60 +116,6 @@ def _resolve_valid_default_root(
     return valid_paths[0]
 
 
-def _normalize_folder_paths_for_comparison(
-    folder_paths: Mapping[str, Any],
-) -> Dict[str, Set[str]]:
-    """Normalize folder paths for comparison across libraries."""
-
-    normalized: Dict[str, Set[str]] = {}
-    for key, values in folder_paths.items():
-        if isinstance(values, str):
-            candidate_values: Iterable[str] = [values]
-        else:
-            try:
-                candidate_values = iter(values)
-            except TypeError:
-                continue
-
-        normalized_values: Set[str] = set()
-        for value in candidate_values:
-            if not isinstance(value, str):
-                continue
-            stripped = value.strip()
-            if not stripped:
-                continue
-            normalized_values.add(os.path.normcase(os.path.normpath(stripped)))
-
-        if normalized_values:
-            normalized[key] = normalized_values
-
-    return normalized
-
-
-def _normalize_library_folder_paths(
-    library_payload: Mapping[str, Any],
-) -> Dict[str, Set[str]]:
-    """Return normalized folder paths extracted from a library payload."""
-
-    folder_paths = library_payload.get("folder_paths")
-    if isinstance(folder_paths, Mapping):
-        return _normalize_folder_paths_for_comparison(folder_paths)
-    return {}
-
-
-def _get_template_folder_paths() -> Dict[str, Set[str]]:
-    """Return normalized folder paths defined in the bundled template."""
-
-    template_payload = load_settings_template()
-    if not template_payload:
-        return {}
-
-    folder_paths = template_payload.get("folder_paths")
-    if isinstance(folder_paths, Mapping):
-        return _normalize_folder_paths_for_comparison(folder_paths)
-    return {}
-
-
 class Config:
     """Global configuration for LoRA Manager"""
 
@@ -166,12 +135,32 @@ class Config:
         self._preview_root_paths: Set[Path] = set()
         # Fingerprint of the symlink layout from the last successful scan
         self._cached_fingerprint: Optional[Dict[str, object]] = None
+        # Configured (existence-unfiltered) primary roots per model type. The live
+        # lists below drop paths whose directory is missing right now (a drive
+        # that is switched off), which must not be mistaken for "the user
+        # removed this path": these are what `save_folder_paths_to_settings()`
+        # persists and what `/roots` reports as unavailable.
+        self._configured_root_paths: Dict[str, List[str]] = {}
         self.loras_roots = self._init_lora_paths()
         self.checkpoints_roots = None
         self.unet_roots = None
         self.embeddings_roots = None
         self.base_models_roots = self._init_checkpoint_paths()
         self.embeddings_roots = self._init_embedding_paths()
+        # Other-model roots (VAE, upscalers, text encoders, ...): flat deduped
+        # list plus a normalized root -> sub_type map and per-folder_paths-key
+        # roots for settings persistence.
+        self.other_roots: Optional[List[str]] = None
+        self.other_root_subtypes: Dict[str, str] = {}
+        self.other_folder_roots: Dict[str, List[str]] = {}
+        self.other_roots = self._init_other_paths()
+        # Workflow roots (ComfyUI workflow JSON library). Opt-in feature:
+        # empty while ``enable_workflows`` is off. Not a ComfyUI folder_paths
+        # category — sourced from LoRA Manager's own settings in both modes.
+        self.workflows_roots: List[str] = []
+        self.workflows_roots = self._init_workflow_paths()
+        self.wildcards_roots: List[str] = []
+        self.wildcards_roots = self._init_wildcard_paths()
         # Extra paths (only for LoRA Manager, not shared with ComfyUI)
         self.extra_loras_roots: List[str] = []
         self.extra_checkpoints_roots: List[str] = []
@@ -179,8 +168,8 @@ class Config:
         self.extra_embeddings_roots: List[str] = []
         self.recipes_path: str = ""
 
-        # Load extra folder paths from active library settings before symlink scan
-        # so both primary and extra paths are discovered in a single pass.
+        # Load extra folder paths before the symlink scan so primary and extra
+        # roots are discovered in a single pass.
         self._load_extra_paths_from_settings()
 
         # Scan symbolic links during initialization
@@ -191,36 +180,17 @@ class Config:
             self.save_folder_paths_to_settings()
 
     def _load_extra_paths_from_settings(self) -> None:
-        """Read extra folder paths from the active library and apply them.
-
-        Called during ``Config.__init__`` before the symlink scan so both primary and
-        extra paths are discovered in a single pass.  Mirrors the extra-path
-        portion of ``_apply_library_paths`` without replacing the primary roots
-        that were already resolved via ``folder_paths.get_folder_paths``.
-        """
+        """Load LoRA-Manager-only paths before the initial symlink scan."""
         try:
             from .services.settings_manager import get_settings_manager
 
             settings_manager = get_settings_manager()
-            library_name = settings_manager.get_active_library_name()
-            libraries = settings_manager.get_libraries()
-
-            if not library_name or library_name not in libraries:
-                return
-
-            library_config = libraries[library_name]
-            if not isinstance(library_config, dict):
-                return
-
-            # Always read recipes_path — it is independent of extra folder paths
-            # and must be set before any early returns below.
-            recipes_path = library_config.get("recipes_path", "")
+            recipes_path = settings_manager.get("recipes_path", "")
             if isinstance(recipes_path, str) and recipes_path:
                 self.recipes_path = recipes_path
 
-            extra_folder_paths = library_config.get("extra_folder_paths")
-            if not isinstance(extra_folder_paths, dict):
-                return
+            self._remember_settings_configured_paths(settings_manager.settings)
+            extra_folder_paths = settings_manager.get_extra_folder_paths()
 
             extra_lora = extra_folder_paths.get("loras", []) or []
             extra_checkpoint = extra_folder_paths.get("checkpoints", []) or []
@@ -269,213 +239,204 @@ class Config:
                 )
 
             logger.info(
-                "Applied library settings for '%s' with extra paths: loras=%s, "
-                "checkpoints=%s, embeddings=%s",
-                library_name,
+                "Applied extra folder paths: loras=%s, checkpoints=%s, embeddings=%s",
                 extra_lora,
                 extra_checkpoint,
                 extra_embedding,
             )
 
         except Exception as exc:
-            logger.debug(
-                "Could not load extra paths from library settings: %s", exc
+            logger.debug("Could not load extra folder paths: %s", exc)
+
+    def _drop_missing_roots_without_cache(
+        self,
+        folder_paths_map: Dict[str, List[str]],
+        default_roots: Mapping[str, str],
+    ) -> Dict[str, List[str]]:
+        """Drop saved roots that neither exist nor hold cached entries (issue #1146).
+
+        The startup sync persists what is *configured* rather than what is readable,
+        so a switched-off drive keeps its path (see ``save_folder_paths_to_settings``).
+        A directory the host registered without ever creating it -- ComfyUI adds
+        ``<output>/loras`` and friends for its save nodes whether or not they exist --
+        came along for the ride and stayed there as a permanently "unavailable" root.
+
+        A root that still holds cached entries is exactly the switched-off drive the
+        persistence exists for, so it is kept. A root named by the library's
+        ``default_*_root`` is kept even when it is empty: dropping it would let the
+        next boot repair the default onto another root.
+
+        Best effort: when the cache cannot be consulted, every root is kept.
+        """
+
+        try:
+            from .services.persistent_model_cache import get_persistent_cache
+
+            cache = get_persistent_cache()
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.debug("Keeping every configured model root: %s", exc)
+            return folder_paths_map
+
+        protected = {
+            identity
+            for identity in (
+                normalize_root_identity(path) for path in default_roots.values()
             )
+            if identity
+        }
+
+        filtered: Dict[str, List[str]] = {}
+        for key, paths in folder_paths_map.items():
+            missing = [path for path in paths if not os.path.exists(path)]
+            if not missing:
+                filtered[key] = list(paths)
+                continue
+
+            probe = [
+                path
+                for path in missing
+                if normalize_root_identity(path) not in protected
+            ]
+            try:
+                cached = cache.roots_with_cached_entries(
+                    _CACHE_MODEL_TYPE_BY_FOLDER_KEY.get(key, "other"), probe
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Keeping every configured %s root (%s): %s", key, missing, exc
+                )
+                filtered[key] = list(paths)
+                continue
+
+            cached_ids = {normalize_root_identity(path) for path in cached}
+            filtered[key] = [
+                path
+                for path in paths
+                if os.path.exists(path)
+                or normalize_root_identity(path) in protected
+                or normalize_root_identity(path) in cached_ids
+            ]
+
+        return filtered
 
     def save_folder_paths_to_settings(self):
-        """Persist ComfyUI-derived folder paths to the multi-library settings."""
+        """Persist ComfyUI-derived folder paths to the flat settings schema."""
         try:
             ensure_settings_file(logger)
             from .services.settings_manager import get_settings_manager
 
             settings_service = get_settings_manager()
-            libraries = settings_service.get_libraries()
-            comfy_library = libraries.get("comfyui", {})
-            default_library = libraries.get("default", {})
 
-            template_folder_paths = _get_template_folder_paths()
-            default_library_paths: Dict[str, Set[str]] = {}
-            if isinstance(default_library, Mapping):
-                default_library_paths = _normalize_library_folder_paths(default_library)
-
-            libraries_changed = False
-            if (
-                isinstance(default_library, Mapping)
-                and template_folder_paths
-                and default_library_paths == template_folder_paths
-            ):
-                if "comfyui" in libraries:
-                    try:
-                        settings_service.delete_library("default")
-                        libraries_changed = True
-                        logger.info("Removed template 'default' library entry")
-                    except Exception as delete_error:
-                        logger.debug(
-                            "Failed to delete template 'default' library: %s",
-                            delete_error,
-                        )
-                else:
-                    try:
-                        settings_service.rename_library("default", "comfyui")
-                        libraries_changed = True
-                        logger.info("Renamed template 'default' library to 'comfyui'")
-                    except Exception as rename_error:
-                        logger.debug(
-                            "Failed to rename template 'default' library: %s",
-                            rename_error,
-                        )
-
-            if libraries_changed:
-                libraries = settings_service.get_libraries()
-                comfy_library = libraries.get("comfyui", {})
-                default_library = libraries.get("default", {})
-
+            # Persist what is *configured*, not what is readable right now:
+            # writing the existence-filtered live lists would erase the path of a
+            # drive that happened to be switched off when ComfyUI started.
             target_folder_paths = {
-                "loras": list(self.loras_roots),
-                "checkpoints": list(self.checkpoints_roots or []),
-                "unet": list(self.unet_roots or []),
-                "embeddings": list(self.embeddings_roots or []),
+                "loras": _append_new_paths(
+                    self.configured_roots_for("lora"), self.loras_roots or []
+                ),
+                "checkpoints": _append_new_paths(
+                    self.configured_roots_for("checkpoint"),
+                    self.checkpoints_roots or [],
+                ),
+                "unet": _append_new_paths(
+                    self.configured_roots_for("unet"), self.unet_roots or []
+                ),
+                "embeddings": _append_new_paths(
+                    self.configured_roots_for("embedding"),
+                    self.embeddings_roots or [],
+                ),
             }
-
-            normalized_target_paths = _normalize_folder_paths_for_comparison(
-                target_folder_paths
-            )
-
-            normalized_default_paths: Optional[Dict[str, Set[str]]] = None
-            if isinstance(default_library, Mapping):
-                normalized_default_paths = _normalize_library_folder_paths(
-                    default_library
-                )
-
-            if (
-                not comfy_library
-                and default_library
-                and normalized_target_paths
-                and normalized_default_paths == normalized_target_paths
-            ):
-                try:
-                    settings_service.rename_library("default", "comfyui")
-                    logger.info("Renamed legacy 'default' library to 'comfyui'")
-                    libraries = settings_service.get_libraries()
-                    comfy_library = libraries.get("comfyui", {})
-                except Exception as rename_error:
-                    logger.debug(
-                        "Failed to rename legacy 'default' library: %s", rename_error
+            # The workflow library folder is a top-level LM setting
+            # (workflow_path), not a folder_paths entry, so it is persisted by
+            # SettingsManager and never written into the library's
+            # folder_paths map here.
+            # Persist the other-model roots under their original folder_paths
+            # keys so settings reloads round-trip them.
+            for key, roots in (self.other_folder_roots or {}).items():
+                target_folder_paths[key] = list(roots)
+            # ...and keep an other-model root that is configured but unavailable.
+            configured_other = self.configured_roots_for("other")
+            if configured_other:
+                for key in self._get_enabled_other_folder_keys():
+                    configured_key_roots = self._configured_other_paths_for_key(key)
+                    if not configured_key_roots:
+                        continue
+                    target_folder_paths[key] = _append_new_paths(
+                        configured_key_roots, target_folder_paths.get(key, [])
                     )
 
-            # Clean up a stale "default" library entry that has no meaningful
-            # paths configured (e.g. leftover bootstrap artifact).  This only
-            # fires when "comfyui" already exists so we never delete the last
-            # remaining library.
-            if (
-                "default" in libraries
-                and "comfyui" in libraries
-                and isinstance(default_library, Mapping)
-            ):
-                default_folder_paths = _normalize_library_folder_paths(
-                    default_library
-                )
-                default_extra_paths = default_library.get("extra_folder_paths", {})
-                has_meaningful_paths = bool(default_folder_paths) or bool(
-                    default_extra_paths
-                ) or any(
-                    default_library.get(key)
-                    for key in (
-                        "default_lora_root",
-                        "default_checkpoint_root",
-                        "default_unet_root",
-                        "default_embedding_root",
-                        "recipes_path",
-                    )
-                )
-                if not has_meaningful_paths:
-                    try:
-                        settings_service.delete_library("default")
-                        libraries_changed = True
-                        logger.info(
-                            "Removed stale 'default' library entry "
-                            "with no meaningful paths configured"
-                        )
-                        libraries = settings_service.get_libraries()
-                        comfy_library = libraries.get("comfyui", {})
-                    except Exception as delete_error:
-                        logger.debug(
-                            "Failed to remove stale 'default' library: %s",
-                            delete_error,
-                        )
-
+            extra_folder_paths = settings_service.get_extra_folder_paths()
             default_lora_root = _resolve_valid_default_root(
-                comfy_library.get("default_lora_root", ""),
-                list(self.loras_roots or []),
+                settings_service.get("default_lora_root", ""),
+                # A configured-but-unavailable root is still a valid choice: it
+                # must not be "repaired" away just because its drive is off.
+                _append_new_paths(
+                    self.configured_roots_for(
+                        "lora"
+                    ),
+                    self.loras_roots or [],
+                ),
                 list(self.loras_roots or [])
-                + list(comfy_library.get("extra_folder_paths", {}).get("loras", []) or []),
+                + list(extra_folder_paths.get("loras", []) or []),
                 "default_lora_root",
             )
 
             default_checkpoint_root = _resolve_valid_default_root(
-                comfy_library.get("default_checkpoint_root", ""),
-                list(self.checkpoints_roots or []),
+                settings_service.get("default_checkpoint_root", ""),
+                # A configured-but-unavailable root is still a valid choice: it
+                # must not be "repaired" away just because its drive is off.
+                _append_new_paths(
+                    self.configured_roots_for(
+                        "checkpoint"
+                    ),
+                    self.checkpoints_roots or [],
+                ),
                 list(self.checkpoints_roots or [])
-                + list(comfy_library.get("extra_folder_paths", {}).get("checkpoints", []) or []),
+                + list(extra_folder_paths.get("checkpoints", []) or []),
                 "default_checkpoint_root",
             )
 
             default_embedding_root = _resolve_valid_default_root(
-                comfy_library.get("default_embedding_root", ""),
-                list(self.embeddings_roots or []),
+                settings_service.get("default_embedding_root", ""),
+                # A configured-but-unavailable root is still a valid choice: it
+                # must not be "repaired" away just because its drive is off.
+                _append_new_paths(
+                    self.configured_roots_for(
+                        "embedding"
+                    ),
+                    self.embeddings_roots or [],
+                ),
                 list(self.embeddings_roots or [])
-                + list(comfy_library.get("extra_folder_paths", {}).get("embeddings", []) or []),
+                + list(extra_folder_paths.get("embeddings", []) or []),
                 "default_embedding_root",
             )
 
-            metadata = dict(comfy_library.get("metadata", {}))
-            metadata.setdefault("display_name", "ComfyUI")
-            metadata["source"] = "comfyui"
-            extra_folder_paths = {}
-            if isinstance(comfy_library, Mapping):
-                existing_extra_paths = comfy_library.get("extra_folder_paths", {})
-                if isinstance(existing_extra_paths, Mapping):
-                    extra_folder_paths = {
-                        key: list(value) if isinstance(value, list) else []
-                        for key, value in existing_extra_paths.items()
-                    }
-
-            active_library_name = settings_service.get_active_library_name()
-            should_activate = (
-                active_library_name == "comfyui"
-                or self._should_activate_comfy_library(libraries, libraries_changed)
+            # A root that the host registered but never created (and that holds no
+            # cached models) is not a configured root: persisting it would bring it
+            # back as an unavailable root on every boot, and in standalone mode the
+            # saved paths are the only source of truth (issue #1146).
+            default_roots = {
+                "loras": default_lora_root
+                or settings_service.get("default_lora_root", ""),
+                "checkpoints": default_checkpoint_root
+                or settings_service.get("default_checkpoint_root", ""),
+                "unet": settings_service.get("default_unet_root", ""),
+                "embeddings": default_embedding_root
+                or settings_service.get("default_embedding_root", ""),
+            }
+            persisted_folder_paths = self._drop_missing_roots_without_cache(
+                target_folder_paths, default_roots
             )
 
-            settings_service.upsert_library(
-                "comfyui",
-                folder_paths=target_folder_paths,
-                extra_folder_paths=extra_folder_paths,
+            settings_service.update_folder_settings(
+                persisted_folder_paths,
                 default_lora_root=default_lora_root,
                 default_checkpoint_root=default_checkpoint_root,
                 default_embedding_root=default_embedding_root,
-                metadata=metadata,
-                activate=should_activate,
             )
-
-            if should_activate:
-                logger.info("Updated 'comfyui' library with current folder paths")
-            else:
-                logger.info(
-                    "Updated 'comfyui' library with current folder paths without activating it"
-                )
+            logger.info("Updated folder paths from ComfyUI")
         except Exception as e:
             logger.warning(f"Failed to save folder paths: {e}")
-
-    def _should_activate_comfy_library(
-        self, libraries: Mapping[str, Any], libraries_changed: bool
-    ) -> bool:
-        """Return whether startup sync should make the ComfyUI library active."""
-
-        if libraries_changed:
-            return True
-        if not libraries:
-            return True
-        return "comfyui" in libraries and len(libraries) == 1
 
     def _is_link(self, path: str) -> bool:
         try:
@@ -522,6 +483,7 @@ class Config:
         roots.extend(self.loras_roots or [])
         roots.extend(self.base_models_roots or [])
         roots.extend(self.embeddings_roots or [])
+        roots.extend(self.other_roots or [])
         # Include extra paths for scanning symlinks
         roots.extend(self.extra_loras_roots or [])
         roots.extend(self.extra_checkpoints_roots or [])
@@ -585,13 +547,86 @@ class Config:
             if fingerprint_valid and mappings_valid:
                 return
 
-            logger.info("Symlink configuration changed; rescanning symbolic links")
+            logger.info(
+                "Symlink configuration changed; rescanning symbolic links (%s)",
+                self._describe_symlink_cache_invalidation(current_fingerprint),
+            )
 
         self.rebuild_symlink_cache()
         logger.info(
             "Symlink mappings rebuilt and cached in %.2f ms",
             (time.perf_counter() - start) * 1000,
         )
+
+    def _describe_symlink_cache_invalidation(
+        self, current_fingerprint: Dict[str, object]
+    ) -> str:
+        """Summarize why the persisted symlink cache was invalidated.
+
+        Distinguishes a fingerprint mismatch (root set or first-level symlink
+        layout changed) from a stale mapping (a cached link vanished or was
+        retargeted), so the startup log records what actually changed instead
+        of a bare "configuration changed".
+        """
+        cached = self._cached_fingerprint
+        if not isinstance(cached, dict) or not cached:
+            return "cache has no usable fingerprint"
+
+        if current_fingerprint == cached:
+            return "cached symlink mapping failed validation"
+
+        def _root_set(value: object) -> Set[str]:
+            if not isinstance(value, list):
+                return set()
+            return {item for item in value if isinstance(item, str)}
+
+        def _link_set(value: object) -> Set[Tuple[str, str]]:
+            pairs: Set[Tuple[str, str]] = set()
+            if isinstance(value, list):
+                for entry in value:
+                    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                        pairs.add((str(entry[0]), str(entry[1])))
+            return pairs
+
+        def _format(items: List[str]) -> str:
+            shown = items[:3]
+            suffix = f" +{len(items) - 3} more" if len(items) > 3 else ""
+            return ", ".join(shown) + suffix
+
+        reasons: List[str] = []
+        added_roots = sorted(
+            _root_set(current_fingerprint.get("roots"))
+            - _root_set(cached.get("roots"))
+        )
+        removed_roots = sorted(
+            _root_set(cached.get("roots"))
+            - _root_set(current_fingerprint.get("roots"))
+        )
+        if added_roots:
+            reasons.append(f"roots added: {_format(added_roots)}")
+        if removed_roots:
+            reasons.append(f"roots removed: {_format(removed_roots)}")
+
+        added_links = sorted(
+            _link_set(current_fingerprint.get("direct_symlinks"))
+            - _link_set(cached.get("direct_symlinks"))
+        )
+        removed_links = sorted(
+            _link_set(cached.get("direct_symlinks"))
+            - _link_set(current_fingerprint.get("direct_symlinks"))
+        )
+        if added_links:
+            reasons.append(
+                "symlinks added: "
+                + _format([f"{link} -> {target}" for link, target in added_links])
+            )
+        if removed_links:
+            reasons.append(
+                "symlinks removed: "
+                + _format([f"{link} -> {target}" for link, target in removed_links])
+            )
+
+        return "; ".join(reasons) or "fingerprint structure differs"
 
     def rebuild_symlink_cache(self) -> None:
         """Force a fresh scan of all symbolic links and update the persistent cache."""
@@ -694,14 +729,14 @@ class Config:
 
             # Check if symlink still exists
             if not self._is_link(link_path):
-                logger.debug("Cached symlink no longer exists: %s", link_path)
+                logger.info("Cached symlink no longer exists: %s", link_path)
                 return False
 
             # Check if target is still the same
             try:
                 actual_target = self._normalize_path(os.path.realpath(link_path))
                 if actual_target != target:
-                    logger.debug(
+                    logger.info(
                         "Symlink target changed: %s -> %s (cached: %s)",
                         link_path,
                         actual_target,
@@ -709,7 +744,7 @@ class Config:
                     )
                     return False
             except OSError:
-                logger.debug("Cannot resolve symlink: %s", link_path)
+                logger.info("Cannot resolve symlink: %s", link_path)
                 return False
 
         return True
@@ -782,6 +817,16 @@ class Config:
                         )
         except Exception as e:
             logger.error(f"Error scanning links in {root}: {e}")
+
+    def iter_path_mappings(self) -> List[Tuple[str, str]]:
+        """Return the known ``(physical target, virtual link)`` symlink pairs.
+
+        Only symlinks directly under a model root are tracked (see
+        :meth:`_scan_symbolic_links`), so callers must treat this as a partial
+        view of the on-disk link layout — enough to notice that a linked drive
+        went away, not enough to resolve nested links.
+        """
+        return list(self._path_mappings.items())
 
     def add_path_mapping(self, link_path: str, target_path: str):
         """Add a symbolic link path mapping
@@ -862,6 +907,12 @@ class Config:
             preview_roots.update(self._expand_preview_root(root))
         for root in self.embeddings_roots or []:
             preview_roots.update(self._expand_preview_root(root))
+        for root in self.other_roots or []:
+            preview_roots.update(self._expand_preview_root(root))
+        for root in self.workflows_roots or []:
+            preview_roots.update(self._expand_preview_root(root))
+        for root in getattr(self, "wildcards_roots", []) or []:
+            preview_roots.update(self._expand_preview_root(root))
         # Include extra paths for preview access
         for root in self.extra_loras_roots or []:
             preview_roots.update(self._expand_preview_root(root))
@@ -874,6 +925,17 @@ class Config:
         if self.recipes_path:
             preview_roots.update(self._expand_preview_root(self.recipes_path))
 
+        # Centralized sidecar storage holds preview assets outside the model
+        # roots; allow serving them when the mode is active.
+        try:
+            from .utils.sidecar_paths import get_sidecar_root  # Local import to avoid circular dependency
+
+            sidecar_root = get_sidecar_root()
+        except Exception:  # pragma: no cover - defensive fallback
+            sidecar_root = ""
+        if sidecar_root:
+            preview_roots.update(self._expand_preview_root(sidecar_root))
+
         for target, link in self._path_mappings.items():
             preview_roots.update(self._expand_preview_root(target))
             preview_roots.update(self._expand_preview_root(link))
@@ -882,7 +944,7 @@ class Config:
             path for path in preview_roots if path.is_absolute()
         }
         logger.debug(
-            "Preview roots rebuilt: %d paths from %d lora roots (%d extra), %d checkpoint roots (%d extra), %d embedding roots (%d extra), %d symlink mappings",
+            "Preview roots rebuilt: %d paths from %d lora roots (%d extra), %d checkpoint roots (%d extra), %d embedding roots (%d extra), %d other roots, %d symlink mappings",
             len(self._preview_root_paths),
             len(self.loras_roots or []),
             len(self.extra_loras_roots or []),
@@ -890,6 +952,7 @@ class Config:
             len(self.extra_checkpoints_roots or []),
             len(self.embeddings_roots or []),
             len(self.extra_embeddings_roots or []),
+            len(self.other_roots or []),
             len(self._path_mappings),
         )
 
@@ -1128,11 +1191,161 @@ class Config:
 
         return unique_paths
 
+    def _get_enabled_other_folder_keys(self) -> List[str]:
+        """Return the OTHER_MODEL_FOLDER_SUBTYPES keys that are enabled.
+
+        Other Models management is opt-in: while ``enable_other_models`` is
+        off (the default) no other-model folder is scanned at all. When it is
+        on, only the folder keys of the enabled sub_types are scanned
+        (text_encoder merges ``text_encoders`` with the legacy ``clip`` key).
+        """
+        try:
+            from .services.settings_manager import get_settings_manager
+
+            enabled_sub_types = get_settings_manager().get_enabled_other_sub_types()
+        except Exception:
+            enabled_sub_types = []
+        if not enabled_sub_types:
+            return []
+        allowed = set(enabled_sub_types)
+        return [
+            key
+            for key, sub_type in OTHER_MODEL_FOLDER_SUBTYPES.items()
+            if sub_type in allowed
+        ]
+
+    @staticmethod
+    def _collapse_legacy_folder_keys(keys: List[str]) -> List[str]:
+        """Drop folder keys the host already normalizes onto another queried key.
+
+        ComfyUI's ``folder_paths`` rewrites legacy names before every access
+        (``clip`` -> ``text_encoders``, ``unet`` -> ``diffusion_models``), and
+        registers both legacy directories under the canonical key, so
+        ``get_folder_paths("clip")`` returns exactly the same list as
+        ``get_folder_paths("text_encoders")``. Querying both therefore reports
+        every text-encoder folder twice and trips the overlap guard with a
+        conflict the user cannot fix.
+
+        When the host exposes ``map_legacy`` the alias is provably redundant and
+        is skipped (an empty canonical list implies an empty alias list).
+        Without it - the standalone mock, whose keys are independent
+        ``settings.json`` entries - every key is kept, because a ``clip``-only
+        configuration is then genuinely distinct.
+        """
+        map_legacy = getattr(folder_paths, "map_legacy", None)
+        if not callable(map_legacy):
+            return list(keys)
+
+        queried = set(keys)
+        collapsed: List[str] = []
+        for key in keys:
+            try:
+                canonical = map_legacy(key)
+            except Exception:
+                canonical = key
+            if canonical != key and canonical in queried:
+                logger.debug(
+                    "Skipping legacy folder key '%s'; the host resolves it to "
+                    "'%s', which is queried as well.",
+                    key,
+                    canonical,
+                )
+                continue
+            collapsed.append(key)
+        return collapsed
+
+    def _prepare_other_paths(
+        self, folder_path_map: Mapping[str, Iterable[str]]
+    ) -> Tuple[List[str], Dict[str, str], Dict[str, List[str]]]:
+        """Prepare other-model paths from a folder_paths-key -> raw paths map.
+
+        Returns:
+            Tuple of (all_unique_roots, business_root -> sub_type map,
+            folder_paths key -> business roots). This method does NOT modify
+            instance variables - callers must set them.
+        """
+        unique_paths: List[str] = []
+        sub_type_map: Dict[str, str] = {}
+        per_key_roots: Dict[str, List[str]] = {}
+        # real path -> (business path, sub_type) of the category that claimed it
+        seen_real_paths: Dict[str, Tuple[str, str]] = {}
+
+        # Cross-scanner overlap detection: warn when an "other" root is
+        # already covered by the checkpoints/unet or embeddings scanners.
+        # Kept (not dropped) on purpose - duplicate cards across pages are
+        # cosmetic, while dropping would silently unmanage the files.
+        covered_real_paths = {
+            os.path.normpath(os.path.realpath(path)).replace(os.sep, "/"): path
+            for path in [
+                *(self.base_models_roots or []),
+                *(self.embeddings_roots or []),
+            ]
+            if isinstance(path, str) and path.strip() and os.path.exists(path)
+        }
+
+        for key, sub_type in OTHER_MODEL_FOLDER_SUBTYPES.items():
+            raw_paths = folder_path_map.get(key)
+            if not raw_paths:
+                continue
+            path_map = self._dedupe_existing_paths(raw_paths)
+            key_roots: List[str] = []
+            for real_path, business_path in sorted(
+                path_map.items(), key=lambda item: item[1].lower()
+            ):
+                seen = seen_real_paths.get(real_path)
+                if seen is not None:
+                    seen_business_path, seen_sub_type = seen
+                    if seen_sub_type == sub_type:
+                        # Same category reached through a second folder_paths
+                        # key (legacy alias, or a sub_type spanning two keys).
+                        # Expected, so never a "fix your configuration" warning.
+                        logger.debug(
+                            "Ignoring duplicate folder '%s' for category '%s' "
+                            "(already covered by '%s').",
+                            business_path,
+                            sub_type,
+                            seen_business_path,
+                        )
+                    else:
+                        logger.warning(
+                            "Detected the same folder '%s' under multiple other-model "
+                            "categories ('%s' is already mapped as '%s'). Keeping the "
+                            "first category; please fix your path configuration.",
+                            business_path,
+                            seen_business_path,
+                            seen_sub_type,
+                        )
+                    continue
+                seen_real_paths[real_path] = (business_path, sub_type)
+                unique_paths.append(business_path)
+                key_roots.append(business_path)
+                sub_type_map[business_path] = sub_type
+
+                if real_path != business_path:
+                    self.add_path_mapping(business_path, real_path)
+
+                covered_by = covered_real_paths.get(real_path)
+                if covered_by:
+                    logger.warning(
+                        "Detected an other-model root ('%s', category '%s') that "
+                        "overlaps an existing checkpoints/embeddings root ('%s'). "
+                        "The same files will appear on both pages; please review "
+                        "your path configuration.",
+                        business_path,
+                        key,
+                        covered_by,
+                    )
+            if key_roots:
+                per_key_roots[key] = key_roots
+
+        return unique_paths, sub_type_map, per_key_roots
+
     def _apply_library_paths(
         self,
         folder_paths: Mapping[str, Any],
         extra_folder_paths: Optional[Mapping[str, Any]] = None,
         recipes_path: str = "",
+        workflow_path: str = "",
     ) -> None:
         self._path_mappings.clear()
         self._preview_root_paths = set()
@@ -1143,6 +1356,14 @@ class Config:
         unet_paths = folder_paths.get("unet", []) or []
         embedding_paths = folder_paths.get("embeddings", []) or []
 
+        # The snapshot is the authoritative configured set: unlike the live lists
+        # below it keeps paths whose directory is missing right now, and a path
+        # the user removed from the library is forgotten here.
+        self._remember_configured_paths("lora", lora_paths)
+        self._remember_configured_paths("checkpoint", checkpoint_paths)
+        self._remember_configured_paths("unet", unet_paths)
+        self._remember_configured_paths("embedding", embedding_paths)
+
         self.loras_roots = self._prepare_lora_paths(lora_paths)
         (
             self.base_models_roots,
@@ -1150,6 +1371,42 @@ class Config:
             self.unet_roots,
         ) = self._prepare_checkpoint_paths(checkpoint_paths, unet_paths)
         self.embeddings_roots = self._prepare_embedding_paths(embedding_paths)
+
+        other_path_map = {
+            key: folder_paths.get(key, []) or []
+            for key in self._get_enabled_other_folder_keys()
+        }
+        self._remember_configured_paths(
+            "other",
+            [path for paths in other_path_map.values() for path in paths],
+        )
+        (
+            self.other_roots,
+            self.other_root_subtypes,
+            self.other_folder_roots,
+        ) = self._prepare_other_paths(other_path_map)
+
+        # The workflow library is a single LM-owned folder (workflow_path),
+        # not a ComfyUI folder_paths category; the live root stays empty while
+        # the opt-in feature is off.
+        normalized_workflow_path = (
+            workflow_path.strip() if isinstance(workflow_path, str) else ""
+        )
+        self._remember_configured_paths(
+            "workflow", [normalized_workflow_path] if normalized_workflow_path else []
+        )
+        try:
+            from .services.settings_manager import get_settings_manager
+
+            workflows_enabled = get_settings_manager().is_workflows_enabled()
+        except Exception:  # pragma: no cover - defensive fallback
+            workflows_enabled = False
+        self.workflows_roots = (
+            self._prepare_lora_paths([normalized_workflow_path])
+            if workflows_enabled and normalized_workflow_path
+            else []
+        )
+        self.wildcards_roots = self._init_wildcard_paths()
 
         # Process extra paths (only for LoRA Manager, not shared with ComfyUI)
         extra_paths = extra_folder_paths or {}
@@ -1200,10 +1457,55 @@ class Config:
 
         self._initialize_symlink_mappings()
 
+    def _remember_settings_configured_paths(
+        self, settings: Mapping[str, Any]
+    ) -> None:
+        """Remember configured paths, including currently missing directories.
+
+        In standalone mode the host mock filters non-existent paths, making the
+        saved settings authoritative. In plugin mode ComfyUI's unfiltered list is
+        authoritative instead.
+        """
+        if not standalone_mode:
+            return
+
+        from .services.settings_manager import get_settings_manager
+
+        folder_paths_map = (
+            settings.get("folder_paths") if isinstance(settings, Mapping) else None
+        )
+        if not isinstance(folder_paths_map, Mapping):
+            folder_paths_map = getattr(
+                get_settings_manager(), "settings", {}
+            ).get("folder_paths", {})
+        if not isinstance(folder_paths_map, Mapping):
+            return
+
+        for key, model_type in (
+            ("loras", "lora"),
+            ("checkpoints", "checkpoint"),
+            ("unet", "unet"),
+            ("embeddings", "embedding"),
+        ):
+            paths = folder_paths_map.get(key)
+            if isinstance(paths, (list, tuple)):
+                self._remember_configured_paths(model_type, paths)
+
+        core_keys = {"loras", "checkpoints", "unet", "embeddings"}
+        other_paths = [
+            path
+            for key, paths in folder_paths_map.items()
+            if key not in core_keys and isinstance(paths, (list, tuple))
+            for path in paths
+        ]
+        if other_paths:
+            self._remember_configured_paths("other", other_paths)
+
     def _init_lora_paths(self) -> List[str]:
         """Initialize and validate LoRA paths from ComfyUI settings"""
         try:
             raw_paths = folder_paths.get_folder_paths("loras")
+            self._remember_configured_paths("lora", raw_paths)
             unique_paths = self._prepare_lora_paths(raw_paths)
             logger.info(
                 "Found LoRA roots:"
@@ -1224,6 +1526,8 @@ class Config:
         try:
             raw_checkpoint_paths = folder_paths.get_folder_paths("checkpoints")
             raw_unet_paths = folder_paths.get_folder_paths("unet")
+            self._remember_configured_paths("checkpoint", raw_checkpoint_paths)
+            self._remember_configured_paths("unet", raw_unet_paths)
             (
                 unique_paths,
                 self.checkpoints_roots,
@@ -1250,6 +1554,7 @@ class Config:
         """Initialize and validate embedding paths from ComfyUI settings"""
         try:
             raw_paths = folder_paths.get_folder_paths("embeddings")
+            self._remember_configured_paths("embedding", raw_paths)
             unique_paths = self._prepare_embedding_paths(raw_paths)
             logger.info(
                 "Found embedding roots:"
@@ -1267,13 +1572,379 @@ class Config:
             logger.warning(f"Error initializing embedding paths: {e}")
             return []
 
+    def _init_other_paths(self) -> List[str]:
+        """Initialize and validate other-model paths from ComfyUI settings.
+
+        Iterates the enabled OTHER_MODEL_FOLDER_SUBTYPES keys and pulls each
+        from ``folder_paths.get_folder_paths(key)`` (in standalone mode the
+        mock serves arbitrary keys from ``settings.json.folder_paths``).
+        Legacy aliases the host normalizes onto a canonical key (``clip`` ->
+        ``text_encoders``) are collapsed first so the same folders are not
+        reported twice.
+        """
+        try:
+            folder_path_map: Dict[str, List[str]] = {}
+            for key in self._collapse_legacy_folder_keys(
+                self._get_enabled_other_folder_keys()
+            ):
+                try:
+                    folder_path_map[key] = folder_paths.get_folder_paths(key)
+                except Exception as exc:
+                    logger.debug("Error reading folder paths for '%s': %s", key, exc)
+
+            self._remember_configured_paths(
+                "other", [path for paths in folder_path_map.values() for path in paths]
+            )
+
+            (
+                unique_paths,
+                self.other_root_subtypes,
+                self.other_folder_roots,
+            ) = self._prepare_other_paths(folder_path_map)
+
+            logger.info(
+                "Found other model roots:"
+                + ("\n - " + "\n - ".join(unique_paths) if unique_paths else "[]")
+            )
+
+            if not unique_paths:
+                logger.info("No valid other-model folders found in configuration")
+                return []
+
+            return unique_paths
+        except Exception as e:
+            logger.warning(f"Error initializing other model paths: {e}")
+            return []
+
+    def _get_configured_workflow_paths(self) -> List[str]:
+        """Return the configured workflow library folder as a root list.
+
+        Workflow management keeps a single LM-owned folder (``workflow_path``)
+        rather than a ComfyUI ``folder_paths`` category, so both modes source
+        it from LoRA Manager's own settings. The scanner API stays list-based.
+        """
+        try:
+            from .services.settings_manager import get_settings_manager
+
+            path = get_settings_manager().get_workflow_path()
+        except Exception:
+            return []
+        return [path] if path else []
+
+    def _init_workflow_paths(self) -> List[str]:
+        """Initialize and validate the workflow library root.
+
+        Opt-in feature: the live root list stays empty while
+        ``enable_workflows`` is off. The configured folder is remembered so
+        diagnostics can report an unavailable/offline root.
+        """
+        try:
+            raw_paths = self._get_configured_workflow_paths()
+            self._remember_configured_paths("workflow", raw_paths)
+
+            from .services.settings_manager import get_settings_manager
+
+            if not get_settings_manager().is_workflows_enabled():
+                return []
+
+            unique_paths = self._prepare_lora_paths(raw_paths)
+            logger.info(
+                "Found workflow root: %s"
+                % (unique_paths[0] if unique_paths else "[]")
+            )
+            return unique_paths
+        except Exception as e:
+            logger.warning(f"Error initializing workflow paths: {e}")
+            return []
+
+    def refresh_workflow_roots(self) -> None:
+        """Rebuild the workflow root after the opt-in toggle or path change.
+
+        Called when ``enable_workflows`` or ``workflow_path`` is updated so the
+        scanner immediately reflects the new folder without a restart.
+        """
+        self.workflows_roots = self._init_workflow_paths()
+        self._rebuild_preview_roots()
+
+    def _get_configured_wildcard_paths(self) -> List[str]:
+        try:
+            from .services.settings_manager import get_settings_manager
+
+            path = get_settings_manager().get_wildcard_path()
+        except Exception:
+            return []
+        return [path] if path else []
+
+    def _init_wildcard_paths(self) -> List[str]:
+        try:
+            raw_paths = self._get_configured_wildcard_paths()
+            self._remember_configured_paths("wildcard", raw_paths)
+            from .services.settings_manager import get_settings_manager
+
+            if not get_settings_manager().is_wildcards_enabled():
+                return []
+            return self._prepare_lora_paths(raw_paths)
+        except Exception as exc:
+            logger.warning(f"Error initializing wildcard paths: {exc}")
+            return []
+
+    def refresh_wildcard_roots(self) -> None:
+        self.wildcards_roots = self._init_wildcard_paths()
+        self._rebuild_preview_roots()
+
+    def _remember_configured_paths(
+        self, model_type: str, paths: Iterable[str]
+    ) -> None:
+        """Record the configured roots of a model type (they may not exist yet).
+
+        Replaces the previous value rather than merging: every caller knows the
+        complete configured set for its type, so a path the user removed must be
+        forgotten here too.
+        """
+        configured = [
+            path.strip()
+            for path in paths or []
+            if isinstance(path, str) and path.strip()
+        ]
+        # Tolerate partially constructed instances (`Config.__new__`), which the
+        # path-resolution tests build to exercise a single initializer.
+        configured_map = getattr(self, "_configured_root_paths", None)
+        if configured_map is None:
+            configured_map = {}
+            self._configured_root_paths = configured_map
+        configured_map[model_type] = configured
+
+    def configured_roots_for(self, model_type: str) -> List[str]:
+        """Configured roots of a model type, including ones that are unavailable.
+
+        ``get_model_roots()`` on the scanners answers "what can be walked right
+        now"; this answers "what did the user (or the host) configure", which is
+        the set that must survive a switched-off drive in the configuration and
+        the set the refresh menu reports as offline.
+        """
+        return list((getattr(self, "_configured_root_paths", None) or {}).get(model_type, []))
+
+    @staticmethod
+    def _unadmitted_paths(
+        configured: Iterable[str], live: Iterable[str]
+    ) -> List[str]:
+        """Configured roots missing from the live list.
+
+        Admission only ever appends, so a root that is already live can never
+        gain a new entry from re-preparation. Skipping those avoids an
+        ``os.path.exists``/``os.path.realpath`` stat per configured root on
+        every call — a single stat is enough to spin up a sleeping drive,
+        which made even a single-root scan touch every configured disk.
+        """
+        live_identities = {
+            Config._normalize_path_for_comparison(path)
+            for path in (live or [])
+            if isinstance(path, str)
+        }
+        return [
+            path
+            for path in configured
+            if isinstance(path, str)
+            and Config._normalize_path_for_comparison(path) not in live_identities
+        ]
+
+    def admit_configured_roots(self) -> List[str]:
+        """Append configured roots that became readable again, never removing any.
+
+        The live lists are built once at startup (and when a library snapshot is
+        applied), so a drive plugged in later is invisible until the process is
+        restarted. Re-running the per-type prepare helpers against the configured
+        paths and appending only the new entries is what makes "plug the drive
+        in, scan it" work without a restart. Nothing is ever dropped or
+        re-ordered — see ``_append_new_paths`` for why order matters.
+
+        Only configured roots that are not live yet are probed on the
+        filesystem (``_unadmitted_paths``); already-live roots are skipped so
+        routine scans never stat healthy drives.
+
+        Returns the paths that were admitted by this call.
+        """
+        admitted: List[str] = []
+
+        def _extend(current, candidates) -> List[str]:
+            merged = _append_new_paths(list(current or []), candidates)
+            admitted.extend(
+                path for path in merged if path not in (current or [])
+            )
+            return merged
+
+        try:
+            lora_configured = self._unadmitted_paths(
+                self.configured_roots_for("lora"), self.loras_roots
+            )
+            if lora_configured:
+                self.loras_roots = _extend(
+                    self.loras_roots, self._prepare_lora_paths(lora_configured)
+                )
+
+            checkpoint_configured = self._unadmitted_paths(
+                self.configured_roots_for("checkpoint"), self.checkpoints_roots
+            )
+            unet_configured = self._unadmitted_paths(
+                self.configured_roots_for("unet"), self.unet_roots
+            )
+            if checkpoint_configured or unet_configured:
+                (
+                    all_roots,
+                    checkpoint_roots,
+                    unet_roots,
+                ) = self._prepare_checkpoint_paths(
+                    checkpoint_configured, unet_configured
+                )
+                self.base_models_roots = _extend(self.base_models_roots, all_roots)
+                self.checkpoints_roots = _extend(self.checkpoints_roots, checkpoint_roots)
+                self.unet_roots = _extend(self.unet_roots, unet_roots)
+
+            embedding_configured = self._unadmitted_paths(
+                self.configured_roots_for("embedding"), self.embeddings_roots
+            )
+            if embedding_configured:
+                self.embeddings_roots = _extend(
+                    self.embeddings_roots,
+                    self._prepare_embedding_paths(embedding_configured),
+                )
+
+            other_missing_by_key = {
+                key: missing
+                for key in self._get_enabled_other_folder_keys()
+                if (
+                    missing := self._unadmitted_paths(
+                        self._configured_other_paths_for_key(key),
+                        self.other_folder_roots.get(key, []),
+                    )
+                )
+            }
+            if other_missing_by_key:
+                (
+                    other_roots,
+                    other_subtypes,
+                    other_per_key,
+                ) = self._prepare_other_paths(other_missing_by_key)
+                self.other_roots = _extend(self.other_roots, other_roots)
+                for root, sub_type in other_subtypes.items():
+                    self.other_root_subtypes.setdefault(root, sub_type)
+                for key, roots in other_per_key.items():
+                    self.other_folder_roots[key] = _append_new_paths(
+                        self.other_folder_roots.get(key, []), roots
+                    )
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.warning("Failed to admit configured roots: %s", exc)
+            return admitted
+
+        if admitted:
+            logger.info(
+                "Admitted %d previously unavailable model root(s): %s",
+                len(admitted),
+                ", ".join(admitted),
+            )
+            try:
+                # Previews of the newly admitted drive must be servable again.
+                self.refresh_preview_roots()
+            except Exception as exc:  # pragma: no cover - defensive logging
+                logger.debug("Failed to refresh preview roots: %s", exc)
+        return admitted
+
+    def _configured_other_paths_for_key(self, key: str) -> List[str]:
+        """Configured other-model paths for one folder_paths key (may not exist)."""
+        try:
+            return [
+                path.strip()
+                for path in folder_paths.get_folder_paths(key) or []
+                if isinstance(path, str) and path.strip()
+            ]
+        except Exception:
+            return []
+
+    def refresh_other_roots(self) -> None:
+        """Rebuild other-model roots after the management toggles changed.
+
+        Called when ``enable_other_models`` / ``enabled_other_sub_types`` are
+        updated so the scanner immediately reflects the new folder set without
+        a full application restart.
+        """
+        self.other_roots = self._init_other_paths()
+        self._rebuild_preview_roots()
+
+    def refresh_preview_roots(self) -> None:
+        """Rebuild the preview allowlist after path-affecting settings change.
+
+        Called when ``sidecar_storage_mode`` / ``sidecar_storage_path`` are
+        updated so centralized preview assets become servable (or stop being
+        servable) without a restart.
+        """
+        self._rebuild_preview_roots()
+
+    def get_other_models_availability(self) -> Dict[str, Any]:
+        """Report the other-model folders the host can actually expose.
+
+        Independent of the opt-in ``enable_other_models`` toggle: this answers
+        "could Other Models management work here at all?". ComfyUI mode almost
+        always has these folder keys registered, while standalone mode only
+        knows the keys present in ``settings.json.folder_paths`` - so the UI
+        uses this to decide whether announcing the feature would be actionable.
+
+        Returns:
+            ``{"available": bool, "sub_types": {sub_type: [existing roots]}}``.
+            A folder only counts when it exists on disk; an empty folder still
+            counts because CivitAI downloads can target it.
+        """
+        sub_types: Dict[str, List[str]] = {}
+        try:
+            keys = self._collapse_legacy_folder_keys(
+                list(OTHER_MODEL_FOLDER_SUBTYPES.keys())
+            )
+        except Exception:  # pragma: no cover - defensive
+            keys = list(OTHER_MODEL_FOLDER_SUBTYPES.keys())
+
+        for key in keys:
+            sub_type = OTHER_MODEL_FOLDER_SUBTYPES.get(key)
+            if not sub_type:
+                continue
+            try:
+                raw_paths = folder_paths.get_folder_paths(key)
+            except Exception as exc:
+                logger.debug("Error probing folder paths for '%s': %s", key, exc)
+                continue
+
+            bucket = sub_types.setdefault(sub_type, [])
+            for root in sorted(
+                self._dedupe_existing_paths(raw_paths or []).values(),
+                key=lambda path: path.lower(),
+            ):
+                if root not in bucket:
+                    bucket.append(root)
+
+        available_sub_types = {
+            sub_type: roots for sub_type, roots in sub_types.items() if roots
+        }
+        return {
+            "available": bool(available_sub_types),
+            "sub_types": available_sub_types,
+        }
+
     def get_preview_static_url(self, preview_path: str) -> str:
         if not preview_path:
             return ""
 
         normalized = os.path.normpath(preview_path).replace(os.sep, "/")
         encoded_path = urllib.parse.quote(normalized, safe="")
-        return f"/api/lm/previews?path={encoded_path}"
+        url = f"/api/lm/previews?path={encoded_path}"
+        # Previews are served with Cache-Control max-age=86400, so a rewritten
+        # file (e.g. delete + recreate an LM-managed workflow) would keep
+        # showing the stale cached image under the identical URL. Bust the
+        # cache by versioning the URL with the file's modification time.
+        try:
+            version = os.stat(preview_path).st_mtime_ns
+        except OSError:
+            version = 0
+        if version:
+            url += f"&v={version}"
+        return url
 
     def is_preview_path_allowed(self, preview_path: str) -> bool:
         """Return ``True`` if ``preview_path`` is within an allowed directory.
@@ -1397,7 +2068,14 @@ class Config:
             if isinstance(library_config, Mapping)
             else ""
         )
-        self._apply_library_paths(folder_paths, extra_folder_paths, recipes_path)
+        workflow_path = (
+            str(library_config.get("workflow_path", "") or "")
+            if isinstance(library_config, Mapping)
+            else ""
+        )
+        self._apply_library_paths(
+            folder_paths, extra_folder_paths, recipes_path, workflow_path
+        )
 
         logger.info(
             "Applied library settings with %d lora roots (%d extra), %d checkpoint roots (%d extra), and %d embedding roots (%d extra)",
@@ -1409,28 +2087,11 @@ class Config:
             len(self.extra_embeddings_roots or []),
         )
 
-    def get_library_registry_snapshot(self) -> Dict[str, object]:
-        """Return the current library registry and active library name."""
-
-        try:
-            from .services.settings_manager import get_settings_manager
-
-            settings_service = get_settings_manager()
-            libraries = settings_service.get_libraries()
-            active_library = settings_service.get_active_library_name()
-            return {
-                "active_library": active_library,
-                "libraries": libraries,
-            }
-        except Exception as exc:  # pragma: no cover - defensive logging
-            logger.debug("Failed to collect library registry snapshot: %s", exc)
-            return {"active_library": "", "libraries": {}}
-
 
 # Global config instance
 # NOTE: Guard against re-import.  When ServiceRegistry.get_lora_scanner() triggers
 # a fresh import of lora_scanner → config, we must NOT re-execute Config.__init__()
-# (which re-scans all roots, re-registers libraries, etc.).
+# (which re-scans all roots and reloads path settings).
 #
 # Strategy: store the config instance in a dedicated sentinel module
 # ('_lm_config_cache') that is NEVER removed from sys.modules (its key does

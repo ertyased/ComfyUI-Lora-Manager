@@ -1,5 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { lmUrl } from "./base_path.js";
 
 // Mirrors the backend resolver (get_lora_info_absolute): a ".ckpt"/".pt"
 // reference resolves to the same-named .safetensors file. The scanner only
@@ -88,6 +89,383 @@ let availableLorasCache = null;
 let availableLorasPromise = null;
 let availabilityGeneration = 0;
 
+/**
+ * Parse a numeric usage-tips value (accepts numbers and numeric strings).
+ */
+function parseUsageTipNumber(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const parsed = parseFloat(value);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse a "x.x-y.y" range string, tolerating whitespace and negatives.
+ */
+function parseRangeString(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const match = value.trim().match(/^(-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)$/);
+  if (!match) {
+    return null;
+  }
+  return { min: parseFloat(match[1]), max: parseFloat(match[2]) };
+}
+
+/**
+ * Extract the recommended strength range from a usage_tips payload (JSON
+ * string or already-parsed object). Explicit strength_min/strength_max keys
+ * take precedence over the strength_range "x.x-y.y" shorthand. Returns
+ * { min, max, recommended } with null bounds for open-ended ranges, or null
+ * when no valid range is configured.
+ */
+export function parseStrengthRange(usageTips) {
+  let tips = usageTips;
+  if (typeof tips === "string") {
+    if (!tips.trim()) {
+      return null;
+    }
+    try {
+      tips = JSON.parse(tips);
+    } catch {
+      return null;
+    }
+  }
+  if (!tips || typeof tips !== "object") {
+    return null;
+  }
+
+  let min = parseUsageTipNumber(tips.strength_min ?? tips.strengthMin);
+  let max = parseUsageTipNumber(tips.strength_max ?? tips.strengthMax);
+
+  if (min === null || max === null) {
+    const parsed = parseRangeString(tips.strength_range ?? tips.strengthRange);
+    if (parsed) {
+      if (min === null) min = parsed.min;
+      if (max === null) max = parsed.max;
+    }
+  }
+
+  if (min === null && max === null) {
+    return null;
+  }
+  if (min !== null && max !== null && min > max) {
+    return null;
+  }
+
+  return { min, max, recommended: parseUsageTipNumber(tips.strength) };
+}
+
+/**
+ * Describe how a strength value violates the recommended range, or return
+ * null when it is inside (or no range is configured). The returned string is
+ * used as the input's tooltip.
+ */
+export function describeStrengthRangeViolation(value, range) {
+  if (!range) {
+    return null;
+  }
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) {
+    return null;
+  }
+  const { min, max, recommended } = range;
+
+  let direction = null;
+  if (min !== null && numeric < min) {
+    direction = "Below";
+  } else if (max !== null && numeric > max) {
+    direction = "Above";
+  }
+  if (!direction) {
+    return null;
+  }
+
+  let rangeText;
+  if (min !== null && max !== null) {
+    rangeText = `${min.toFixed(2)}\u2013${max.toFixed(2)}`;
+  } else if (min !== null) {
+    rangeText = `\u2265 ${min.toFixed(2)}`;
+  } else {
+    rangeText = `\u2264 ${max.toFixed(2)}`;
+  }
+
+  let text = `${direction} recommended strength range (${rangeText})`;
+  if (recommended !== null) {
+    text += `; recommended: ${recommended.toFixed(2)}`;
+  }
+  return text;
+}
+
+/**
+ * Toggle the out-of-range visual cue on a strength input.
+ */
+export function applyStrengthRangeCue(inputEl, value, range) {
+  const message = describeStrengthRangeViolation(value, range);
+  inputEl.classList.toggle("lm-strength-out-of-range", message !== null);
+  if (message) {
+    inputEl.title = message;
+  } else {
+    inputEl.removeAttribute("title");
+  }
+}
+
+/**
+ * Build the lookup map of recommended strength ranges from cycler-list
+ * entries. Keyed like the availability set (normalized path and basename).
+ */
+export function buildStrengthRangeMap(loras) {
+  const map = new Map();
+  for (const lora of loras || []) {
+    const range = parseStrengthRange(lora?.usage_tips);
+    if (!range) {
+      continue;
+    }
+    const normalized = normalizeLoraNameKey(lora?.file_name);
+    if (!normalized) {
+      continue;
+    }
+    map.set(normalized, range);
+    const slash = normalized.lastIndexOf("/");
+    if (slash >= 0) {
+      map.set(normalized.slice(slash + 1), range);
+    }
+  }
+  return map;
+}
+
+/**
+ * Build the lookup map of row labels from cycler-list entries. Keyed like the
+ * availability set (normalized path and basename), so a row that stores either
+ * form resolves to its label.
+ *
+ * The label is the model name (Civitai / sidecar title). Titles are not unique
+ * in practice -- a LoRA's versions often share one title, and the same title may
+ * cover several files -- so for every title used by more than one file the label
+ * gains a disambiguating prefix: "[v2] Title". Unique titles are left untouched.
+ * The prefix goes first because node rows truncate with an ellipsis, and a
+ * suffix at the end is exactly what a narrow row clips first.
+ */
+export function buildModelNameMap(loras) {
+  const entries = [];
+  for (const lora of loras || []) {
+    const modelName = typeof lora?.model_name === "string" ? lora.model_name.trim() : "";
+    if (!modelName) {
+      continue;
+    }
+    const normalized = normalizeLoraNameKey(lora?.file_name);
+    if (!normalized) {
+      continue;
+    }
+    entries.push({
+      normalized,
+      title: modelName,
+      versionName: typeof lora?.version_name === "string" ? lora.version_name.trim() : "",
+      folder: typeof lora?.folder === "string" ? lora.folder.trim() : "",
+    });
+  }
+
+  const suffixByEntry = new Map();
+  for (const group of groupEntriesByTitle(entries)) {
+    if (group.length < 2) {
+      continue;
+    }
+    const suffixes = resolveTitleSuffixes(group);
+    group.forEach((entry, index) => {
+      const suffix = suffixes[index];
+      if (suffix) {
+        suffixByEntry.set(entry.normalized, suffix);
+      }
+    });
+  }
+
+  const map = new Map();
+  for (const entry of entries) {
+    const suffix = suffixByEntry.get(entry.normalized);
+    const label = suffix ? `[${suffix}] ${entry.title}` : entry.title;
+    map.set(entry.normalized, label);
+    const slash = entry.normalized.lastIndexOf("/");
+    if (slash >= 0) {
+      map.set(entry.normalized.slice(slash + 1), label);
+    }
+  }
+  return map;
+}
+
+const TITLE_SUFFIX_MAX_LEN = 32;
+const TITLE_SUFFIX_MIN_LEN = 2;
+const TITLE_SUFFIX_TOKEN_SPLIT = /[\s_]+/;
+const TITLE_SUFFIX_EDGE_TRIM = /^[\s_:,]+|[\s_:,]+$/g;
+
+/**
+ * Group entries by their title, preserving the order they arrived in.
+ */
+function groupEntriesByTitle(entries) {
+  const groups = new Map();
+  for (const entry of entries) {
+    const group = groups.get(entry.title);
+    if (group) {
+      group.push(entry);
+    } else {
+      groups.set(entry.title, [entry]);
+    }
+  }
+  return groups.values();
+}
+
+/**
+ * Produce one distinguishing suffix per entry of a duplicate-title group.
+ *
+ * Tiers, each used only when it actually separates every member:
+ *   1. Civitai version names, trimmed of the text every member shares
+ *      ("Example_v1" / "Example_v2 (variant)" -> "v1" / "v2 (variant)").
+ *   2. The library folder (e.g. "set" vs "archive/bulk").
+ *   3. The file name, which is always unique.
+ */
+function resolveTitleSuffixes(group) {
+  const versionNames = group.map((entry) => entry.versionName);
+  if (versionNames.every(Boolean)) {
+    const trimmed = trimSharedVersionTokens(versionNames);
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+
+  const folders = group.map((entry) => entry.folder);
+  if (
+    folders.every(Boolean) &&
+    new Set(folders).size === folders.length
+  ) {
+    return folders;
+  }
+
+  return group.map((entry) => {
+    const slash = entry.normalized.lastIndexOf("/");
+    return slash >= 0 ? entry.normalized.slice(slash + 1) : entry.normalized;
+  });
+}
+
+/**
+ * Strip the tokens every version name shares, keeping the most that can be
+ * removed without collapsing a member to something short or ambiguous.
+ *
+ * Removing the shared tail matters as much as the shared head: Civitai often
+ * repeats the release line on each version ("2.2 HIGH v0.08a (nightly)"), so
+ * trimming both leaves the word that actually differs ("HIGH"). Returns null
+ * when no trim leaves every result distinct and at least two characters long --
+ * identical version names cannot be separated this way.
+ */
+function trimSharedVersionTokens(names) {
+  const tokenLists = names.map((name) =>
+    String(name).split(TITLE_SUFFIX_TOKEN_SPLIT).filter(Boolean)
+  );
+  const prefixMax = commonPrefixLength(tokenLists);
+  const suffixMax = commonSuffixLength(tokenLists, prefixMax);
+
+  const candidates = [];
+  for (let prefix = 0; prefix <= prefixMax; prefix += 1) {
+    for (let suffix = 0; suffix <= suffixMax; suffix += 1) {
+      candidates.push([prefix, suffix]);
+    }
+  }
+  candidates.sort(
+    (a, b) => b[0] + b[1] - (a[0] + a[1]) || b[0] - a[0]
+  );
+
+  for (const [prefix, suffix] of candidates) {
+    const labels = tokenLists.map((tokens) =>
+      cleanSuffixLabel(tokens.slice(prefix, suffix ? tokens.length - suffix : tokens.length))
+    );
+    if (
+      labels.every((label) => label.length >= TITLE_SUFFIX_MIN_LEN) &&
+      new Set(labels).size === labels.length
+    ) {
+      return labels;
+    }
+  }
+  return null;
+}
+
+/**
+ * Count the leading tokens shared by every list.
+ */
+function commonPrefixLength(tokenLists) {
+  if (tokenLists.length === 0) {
+    return 0;
+  }
+  let shared = 0;
+  const [first] = tokenLists;
+  for (let i = 0; i < first.length; i += 1) {
+    const token = first[i];
+    if (!tokenLists.every((tokens) => tokens[i] === token)) {
+      break;
+    }
+    shared += 1;
+  }
+  return shared;
+}
+
+/**
+ * Count the trailing tokens shared by every list, ignoring `drop` leading ones.
+ */
+function commonSuffixLength(tokenLists, drop) {
+  if (tokenLists.length === 0) {
+    return 0;
+  }
+  const tails = tokenLists.map((tokens) => tokens.slice(drop).reverse());
+  return commonPrefixLength(tails);
+}
+
+/**
+ * Join suffix tokens into a label, trimming separators and capping the length.
+ */
+function cleanSuffixLabel(tokens) {
+  const joined = tokens
+    .filter(Boolean)
+    .join(" ")
+    .replace(TITLE_SUFFIX_EDGE_TRIM, "")
+    .trim();
+  if (joined.length <= TITLE_SUFFIX_MAX_LEN) {
+    return joined;
+  }
+  return `${joined.slice(0, TITLE_SUFFIX_MAX_LEN - 1).trimEnd()}\u2026`;
+}
+
+/**
+ * Resolve a widget entry name against a normalized-name map built from the
+ * cycler list. Mirrors isLoraNameAvailable's matching: basename fallback for
+ * folder-qualified names, and null for absolute paths (outside the library).
+ */
+function lookupByLoraName(map, name) {
+  if (!map || map.size === 0) {
+    return null;
+  }
+  const normalized = String(name || "").replace(/\\/g, "/");
+  if (normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)) {
+    return null;
+  }
+  const key = normalizeLoraNameKey(name);
+  if (map.has(key)) {
+    return map.get(key);
+  }
+  const slash = key.lastIndexOf("/");
+  if (slash >= 0) {
+    return map.get(key.slice(slash + 1)) || null;
+  }
+  return null;
+}
+
+/**
+ * Refresh the availability cache from the cycler list: the set of known names,
+ * their recommended strength ranges, and their row labels.
+ */
 async function refreshAvailableLoras() {
   const generation = availabilityGeneration;
   try {
@@ -100,16 +478,19 @@ async function refreshAvailableLoras() {
       return null;
     }
     const data = await response.json();
-    const paths = (data?.loras || [])
+    const loras = data?.loras || [];
+    const paths = loras
       .map((lora) => lora?.file_name)
       .filter(Boolean);
     const set = buildAvailableLoraSet(paths);
+    const ranges = buildStrengthRangeMap(loras);
+    const names = buildModelNameMap(loras);
     if (generation !== availabilityGeneration) {
       // Stale response: the cache was invalidated while this fetch was in
       // flight, do not repopulate it with pre-change data.
       return null;
     }
-    availableLorasCache = { set, at: Date.now() };
+    availableLorasCache = { set, ranges, names, at: Date.now() };
     return set;
   } catch (error) {
     console.warn("Failed to fetch available LoRAs:", error);
@@ -149,6 +530,43 @@ export function getAvailableLorasSync() {
     return availableLorasCache.set;
   }
   return null;
+}
+
+/**
+ * Synchronous lookup of a LoRA's recommended strength range from the cached
+ * cycler-list data. Mirrors isLoraNameAvailable's matching: basename fallback
+ * for folder-qualified names, and null for absolute paths or while the cache
+ * is not loaded (no cue is shown in those cases).
+ */
+export function getLoraStrengthRange(name) {
+  if (
+    !availableLorasCache ||
+    Date.now() - availableLorasCache.at >= AVAILABLE_LORAS_TTL_MS
+  ) {
+    return null;
+  }
+  return lookupByLoraName(availableLorasCache.ranges, name);
+}
+
+/**
+ * Synchronous label for a LoRA row on a node widget.
+ *
+ * Returns the library model name (Civitai / sidecar title) when `displayMode`
+ * asks for model names and the library knows this file, otherwise the stored
+ * entry name unchanged. The widget passes the mode it read from ComfyUI's
+ * settings at render time, so no cached preference is kept here. The stored name
+ * is what the widget value must keep — only the label changes — so callers must
+ * leave the LoRA name they persist untouched.
+ *
+ * The cached map is used even after its TTL expires: labels are display-only,
+ * and falling back to file names while a refresh is in flight would flash the
+ * old value under the user. A library change drops the cache entirely.
+ */
+export function getLoraDisplayName(name, displayMode = "file_name") {
+  if (displayMode !== "model_name" || !availableLorasCache) {
+    return name;
+  }
+  return lookupByLoraName(availableLorasCache.names, name) || name;
 }
 
 /**
@@ -208,7 +626,7 @@ function connectLibraryChangeSocket() {
   const protocol = window.location.protocol === "https:" ? "wss://" : "ws://";
   let ws;
   try {
-    ws = new WebSocket(`${protocol}${window.location.host}/ws/fetch-progress`);
+    ws = new WebSocket(`${protocol}${window.location.host}${lmUrl("/ws/fetch-progress")}`);
   } catch (error) {
     return;
   }
@@ -253,7 +671,7 @@ export function formatLoraValue(loras) {
   return loras;
 }
 
-// Determine if clip entry should be shown - now based on expanded property or initial diff values
+// Determine if clip controls should be shown - now based on expanded property or initial diff values
 export function shouldShowClipEntry(loraData) {
   // If expanded property exists, use that
   if (loraData.hasOwnProperty('expanded')) {
@@ -273,23 +691,39 @@ export function syncClipStrengthIfCollapsed(loraData) {
 }
 
 // Function to directly save the recipe without dialog
-export async function saveRecipeDirectly() {
+export async function saveRecipeDirectly({ embedWorkflow = false } = {}) {
   try {
     const prompt = await app.graphToPrompt();
     console.log('Prompt:', prompt); // for debugging purposes
+
+    // Embedding the graph is opt-in: it is by far the largest metadata field
+    // and its widget values can contain sensitive data (paths, API keys). The
+    // UI-format graph is sent rather than the API prompt so node layout and
+    // groups survive — that is what "Send Workflow to ComfyUI" restores.
+    const requestBody = {};
+    if (embedWorkflow) {
+      if (prompt && prompt.workflow) {
+        requestBody.workflow = prompt.workflow;
+      } else {
+        showToast('No workflow available to embed; saving the recipe without it', 'warning');
+      }
+    }
+
     // Show loading toast
     if (app && app.extensionManager && app.extensionManager.toast) {
       app.extensionManager.toast.add({
         severity: 'info',
-        summary: 'Saving Recipe',
+        summary: embedWorkflow ? 'Saving Recipe with Workflow' : 'Saving Recipe',
         detail: 'Please wait...',
         life: 2000
       });
     }
     
     // Send the request to the backend API
-    const response = await fetch('/api/lm/recipes/save-from-widget', {
-      method: 'POST'
+    const response = await fetch(lmUrl('/api/lm/recipes/save-from-widget'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(requestBody)
     });
     
     const result = await response.json();
@@ -297,12 +731,23 @@ export async function saveRecipeDirectly() {
     // Show result toast
     if (app && app.extensionManager && app.extensionManager.toast) {
       if (result.success) {
-        app.extensionManager.toast.add({
-          severity: 'success',
-          summary: 'Recipe Saved',
-          detail: 'Recipe has been saved successfully',
-          life: 3000
-        });
+        let severity = 'success';
+        let summary = embedWorkflow ? 'Recipe Saved with Workflow' : 'Recipe Saved';
+        let detail = embedWorkflow
+          ? 'Recipe and the current workflow have been saved'
+          : 'Recipe has been saved successfully';
+
+        if (embedWorkflow && result.workflow_skipped === 'too_large') {
+          severity = 'warn';
+          summary = 'Recipe Saved without Workflow';
+          detail = 'The workflow is too large to embed; the recipe was saved without it';
+        } else if (embedWorkflow && result.has_workflow !== true) {
+          severity = 'warn';
+          summary = 'Recipe Saved without Workflow';
+          detail = 'The workflow could not be embedded in the recipe image';
+        }
+
+        app.extensionManager.toast.add({ severity, summary, detail, life: 5000 });
       } else {
         app.extensionManager.toast.add({
           severity: 'error',

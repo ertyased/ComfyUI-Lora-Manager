@@ -12,6 +12,7 @@ from py.services.model_query import (
     SortParams,
 )
 from py.services.model_update_service import ModelUpdateRecord, ModelVersionRecord
+from py.services.model_cache import ModelCache
 from py.utils.models import BaseModelMetadata
 
 
@@ -26,6 +27,21 @@ class StubSettings:
 class DummyService(BaseModelService):
     async def format_response(self, model_data):
         return model_data
+
+
+class StubCacheScanner:
+    def __init__(self, items):
+        self.cache = ModelCache(raw_data=list(items), folders=[])
+        self.backfill_calls = 0
+        self.backfill_done = False
+
+    async def get_cached_data(self):
+        return self.cache
+
+    async def ensure_published_at_backfill(self):
+        if not self.backfill_done:
+            self.backfill_calls += 1
+            self.backfill_done = True
 
 
 class StubRepository(ModelCacheRepository):
@@ -819,6 +835,367 @@ async def test_get_paginated_data_group_by_model_dedup():
 
 
 @pytest.mark.asyncio
+async def test_group_by_model_base_filter_prefers_matching_version():
+    """Issue #1210: with version_grouping=any the grouped card must survive a
+    base-model filter when *any* local version matches, and the matching
+    version must become the card's representative."""
+    items = [
+        {
+            "model_name": "Huge Breasts (MiniMax)",
+            "base_model": "MiniMax H3",
+            "civitai": {"modelId": 1890652, "id": 3220778, "baseModel": "MiniMax H3"},
+        },
+        {
+            "model_name": "Huge Breasts (LTXV)",
+            "base_model": "LTXV 2.3",
+            "civitai": {"modelId": 1890652, "id": 3153430, "baseModel": "LTXV 2.3"},
+        },
+    ]
+    settings = StubSettings({"version_grouping": "any"})
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=settings,
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="name:asc",
+        group_by_model=True,
+        base_models=["LTXV 2.3"],
+    )
+
+    assert response["total"] == 1
+    item = response["items"][0]
+    assert item["base_model"] == "LTXV 2.3"
+    assert item["civitai"]["id"] == 3153430
+    # The card still stands for the whole model, so the badge keeps its count.
+    assert item["version_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_group_by_model_base_filter_drops_group_without_match():
+    """A group with no local version for the filtered base model stays hidden."""
+    items = [
+        {
+            "model_name": "Huge Breasts (MiniMax)",
+            "base_model": "MiniMax H3",
+            "civitai": {"modelId": 1890652, "id": 3220778},
+        },
+        {
+            "model_name": "Huge Breasts (LTXV)",
+            "base_model": "LTXV 2.3",
+            "civitai": {"modelId": 1890652, "id": 3153430},
+        },
+    ]
+    settings = StubSettings({"version_grouping": "any"})
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=settings,
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="name:asc",
+        group_by_model=True,
+        base_models=["SDXL 1.0"],
+    )
+
+    assert response["items"] == []
+    assert response["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_group_by_model_base_filter_same_base_mode_unchanged():
+    """same_base grouping already yields one card per base model: filtering by
+    that base model returns the card with its per-base version count."""
+    items = [
+        {
+            "model_name": "Huge Breasts (MiniMax)",
+            "base_model": "MiniMax H3",
+            "civitai": {"modelId": 1890652, "id": 3220778},
+        },
+        {
+            "model_name": "Huge Breasts (LTXV)",
+            "base_model": "LTXV 2.3",
+            "civitai": {"modelId": 1890652, "id": 3153430},
+        },
+    ]
+    settings = StubSettings({"version_grouping": "same_base"})
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=settings,
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="name:asc",
+        group_by_model=True,
+        base_models=["LTXV 2.3"],
+    )
+
+    assert response["total"] == 1
+    item = response["items"][0]
+    assert item["base_model"] == "LTXV 2.3"
+    assert item["version_count"] == 1
+
+
+@pytest.mark.parametrize("strategy_value", [" Same_Base ", "SAME_BASE", "", None])
+@pytest.mark.asyncio
+async def test_version_grouping_value_is_normalized(strategy_value):
+    """Grouping must interpret the stored strategy like the update-badge scope:
+    trimmed, case-insensitive, falling back to the default for garbage values."""
+    items = [
+        {
+            "model_name": "Huge Breasts (MiniMax)",
+            "base_model": "MiniMax H3",
+            "civitai": {"modelId": 1890652, "id": 3220778},
+        },
+        {
+            "model_name": "Huge Breasts (LTXV)",
+            "base_model": "LTXV 2.3",
+            "civitai": {"modelId": 1890652, "id": 3153430},
+        },
+    ]
+    settings = StubSettings({"version_grouping": strategy_value})
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=settings,
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="name:asc",
+        group_by_model=True,
+    )
+
+    assert {item["base_model"] for item in response["items"]} == {
+        "MiniMax H3",
+        "LTXV 2.3",
+    }
+
+
+@pytest.mark.asyncio
+async def test_group_by_model_search_matches_alternate_version():
+    """Issue #1210 follow-up: a grouped card must stay findable by any local
+    version's file name, and the matching version becomes the card."""
+    items = [
+        {
+            "model_name": "Huge Breasts (MiniMax)",
+            "file_name": "lora-MMH3-Huge_Breasts_v1.0.safetensors",
+            "base_model": "MiniMax H3",
+            "civitai": {"modelId": 1890652, "id": 3220778},
+        },
+        {
+            "model_name": "Huge Breasts (LTXV)",
+            "file_name": "lora-BigSloppyTits_LTXV2.3_v3.0.safetensors",
+            "base_model": "LTXV 2.3",
+            "civitai": {"modelId": 1890652, "id": 3153430},
+        },
+    ]
+    settings = StubSettings({"version_grouping": "any"})
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=settings,
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="name:asc",
+        search="BigSloppyTits",
+        group_by_model=True,
+    )
+
+    assert response["total"] == 1
+    item = response["items"][0]
+    assert item["file_name"] == "lora-BigSloppyTits_LTXV2.3_v3.0.safetensors"
+    assert item["version_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_group_by_model_search_matches_alternate_version_hash():
+    """Hash search is version-specific, so it must reach alternates too."""
+    alt_hash = "b" * 64
+    items = [
+        {
+            "model_name": "Huge Breasts (MiniMax)",
+            "file_name": "lora-MMH3-Huge_Breasts_v1.0.safetensors",
+            "base_model": "MiniMax H3",
+            "sha256": "a" * 64,
+            "civitai": {"modelId": 1890652, "id": 3220778},
+        },
+        {
+            "model_name": "Huge Breasts (LTXV)",
+            "file_name": "lora-BigSloppyTits_LTXV2.3_v3.0.safetensors",
+            "base_model": "LTXV 2.3",
+            "sha256": alt_hash,
+            "civitai": {"modelId": 1890652, "id": 3153430},
+        },
+    ]
+    settings = StubSettings({"version_grouping": "any"})
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=settings,
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="name:asc",
+        search=alt_hash,
+        group_by_model=True,
+    )
+
+    assert response["total"] == 1
+    assert response["items"][0]["sha256"] == alt_hash
+
+
+@pytest.mark.asyncio
+async def test_group_by_model_search_respects_search_options():
+    """The pre-group search pass uses the same options as the regular pass, so
+    a term confined to the file name stays filtered out when filename search is
+    disabled."""
+    items = [
+        {
+            "model_name": "Huge Breasts (MiniMax)",
+            "file_name": "lora-MMH3-Huge_Breasts_v1.0.safetensors",
+            "base_model": "MiniMax H3",
+            "civitai": {"modelId": 1890652, "id": 3220778},
+        },
+        {
+            "model_name": "Huge Breasts (LTXV)",
+            "file_name": "lora-BigSloppyTits_LTXV2.3_v3.0.safetensors",
+            "base_model": "LTXV 2.3",
+            "civitai": {"modelId": 1890652, "id": 3153430},
+        },
+    ]
+    settings = StubSettings({"version_grouping": "any"})
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=settings,
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="name:asc",
+        search="BigSloppyTits",
+        search_options={"filename": False, "modelname": True},
+        group_by_model=True,
+    )
+
+    assert response["items"] == []
+    assert response["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_group_by_model_search_and_base_filter_must_both_match():
+    """Group-aware filters are ANDed: the representative must satisfy the
+    search term *and* the base-model filter, so a group that only has one
+    version per criterion is not returned."""
+    items = [
+        {
+            "model_name": "Huge Breasts (MiniMax)",
+            "file_name": "lora-MMH3-Huge_Breasts_v1.0.safetensors",
+            "base_model": "MiniMax H3",
+            "civitai": {"modelId": 1890652, "id": 3220778},
+        },
+        {
+            "model_name": "Huge Breasts (LTXV)",
+            "file_name": "lora-BigSloppyTits_LTXV2.3_v3.0.safetensors",
+            "base_model": "LTXV 2.3",
+            "civitai": {"modelId": 1890652, "id": 3153430},
+        },
+    ]
+    settings = StubSettings({"version_grouping": "any"})
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=settings,
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="name:asc",
+        search="MiniMax",
+        base_models=["LTXV 2.3"],
+        group_by_model=True,
+    )
+
+    assert response["items"] == []
+    assert response["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_group_by_model_search_same_base_mode_unchanged():
+    """same_base grouping already isolates the versions: searching an alternate
+    file name returns that version's own card."""
+    items = [
+        {
+            "model_name": "Huge Breasts (MiniMax)",
+            "file_name": "lora-MMH3-Huge_Breasts_v1.0.safetensors",
+            "base_model": "MiniMax H3",
+            "civitai": {"modelId": 1890652, "id": 3220778},
+        },
+        {
+            "model_name": "Huge Breasts (LTXV)",
+            "file_name": "lora-BigSloppyTits_LTXV2.3_v3.0.safetensors",
+            "base_model": "LTXV 2.3",
+            "civitai": {"modelId": 1890652, "id": 3153430},
+        },
+    ]
+    settings = StubSettings({"version_grouping": "same_base"})
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=settings,
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="name:asc",
+        search="BigSloppyTits",
+        group_by_model=True,
+    )
+
+    assert response["total"] == 1
+    item = response["items"][0]
+    assert item["base_model"] == "LTXV 2.3"
+    assert item["version_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_get_paginated_data_versions_count_non_grouped_desc():
     """Non-grouped, versions_count:desc — groups by model, sorts by count desc,
     within-group by version id desc, then flattens."""
@@ -1263,39 +1640,8 @@ async def test_get_model_civitai_url_falls_back_when_host_setting_is_not_a_strin
     }
 
 
-class TestHfGroupKey:
-    """Tests for _extract_hf_group_key and _extract_group_key."""
-
-    # --- _extract_hf_group_key ---
-
-    def test_hf_group_key_valid_url(self):
-        """Standard HF URL returns hf:user/repo."""
-        item = {"hf_url": "https://huggingface.co/unsloth/qwen-edit"}
-        assert BaseModelService._extract_hf_group_key(item) == "hf:unsloth/qwen-edit"
-
-    def test_hf_group_key_url_with_subpath(self):
-        """URL with subpath still extracts just owner/repo."""
-        item = {"hf_url": "https://huggingface.co/user/repo/resolve/main/file.safetensors"}
-        assert BaseModelService._extract_hf_group_key(item) == "hf:user/repo"
-
-    def test_hf_group_key_empty_url(self):
-        """Empty hf_url returns None."""
-        assert BaseModelService._extract_hf_group_key({"hf_url": ""}) is None
-
-    def test_hf_group_key_no_url(self):
-        """Missing hf_url key returns None."""
-        assert BaseModelService._extract_hf_group_key({}) is None
-
-    def test_hf_group_key_none_url(self):
-        """None hf_url returns None."""
-        assert BaseModelService._extract_hf_group_key({"hf_url": None}) is None
-
-    def test_hf_group_key_invalid_url(self):
-        """Malformed HF URL returns None."""
-        assert BaseModelService._extract_hf_group_key({"hf_url": "not-a-url"}) is None
-        assert BaseModelService._extract_hf_group_key({"hf_url": "https://example.com"}) is None
-
-    # --- _extract_group_key ---
+class TestSourceGroupKey:
+    """Tests for _extract_group_key (CivitAI id, then site-native source identity)."""
 
     def test_group_key_civitai_only(self):
         """CivitAI modelId returned as int."""
@@ -1303,30 +1649,64 @@ class TestHfGroupKey:
         assert BaseModelService._extract_group_key(item) == 123
 
     def test_group_key_hf_only(self):
-        """HF-only item returns hf:user/repo string."""
+        """HF-linked items never group: a repository is not a model identity."""
         item = {"hf_url": "https://huggingface.co/user/repo"}
-        assert BaseModelService._extract_group_key(item) == "hf:user/repo"
+        assert BaseModelService._extract_group_key(item) is None
 
     def test_group_key_civitai_preferred(self):
-        """CivitAI modelId takes precedence over hf_url."""
+        """CivitAI modelId takes precedence over any source identity."""
         item = {
             "civitai": {"modelId": 456},
-            "hf_url": "https://huggingface.co/other/repo",
+            "source_url": "https://tensor.art/models/789",
         }
         assert BaseModelService._extract_group_key(item) == 456
 
     def test_group_key_neither(self):
-        """No CivitAI or HF returns None."""
+        """No CivitAI or groupable source returns None."""
         assert BaseModelService._extract_group_key({}) is None
         assert BaseModelService._extract_group_key({"some": "data"}) is None
 
     def test_group_key_civitai_none_model_id(self):
-        """civitai.modelId=None falls through to HF."""
+        """civitai.modelId=None falls through to the source identity."""
         item = {
             "civitai": {"modelId": None},
-            "hf_url": "https://huggingface.co/user/repo",
+            "source_url": "https://tensor.art/models/789",
         }
-        assert BaseModelService._extract_group_key(item) == "hf:user/repo"
+        assert BaseModelService._extract_group_key(item) == "ta:789"
+
+    def test_group_key_modelscope_uses_published_model_id(self):
+        """ModelScope groups under ms:<modelId> once enrichment recorded it."""
+        item = {
+            "source_platform": "modelscope",
+            "source_url": "https://modelscope.cn/models/u/r",
+            "source_model_id": "555",
+        }
+        assert BaseModelService._extract_group_key(item) == "ms:555"
+
+    def test_group_key_modelscope_unenriched_stays_standalone(self):
+        """Without source_model_id there is no key — never repo-level grouping."""
+        item = {
+            "source_platform": "modelscope",
+            "source_url": "https://modelscope.cn/models/u/r",
+        }
+        assert BaseModelService._extract_group_key(item) is None
+
+    def test_group_key_modelscope_identity_crosses_repos(self):
+        """Same published-model id groups across repos; same repo does not."""
+
+        def ms_item(repo, model_id):
+            return {
+                "source_platform": "modelscope",
+                "source_url": f"https://modelscope.cn/models/{repo}",
+                "source_model_id": model_id,
+            }
+
+        assert BaseModelService._extract_group_key(
+            ms_item("alice/collection", "555")
+        ) == BaseModelService._extract_group_key(ms_item("bob/mirror", "555"))
+        assert BaseModelService._extract_group_key(
+            ms_item("alice/collection", "555")
+        ) != BaseModelService._extract_group_key(ms_item("alice/collection", "777"))
 
 
 class TestApplyHashFilters:
@@ -1394,3 +1774,168 @@ class TestApplyHashFilters:
         result = await service._apply_hash_filters(data, {})
 
         assert result == data
+
+
+class FolderTreeCache:
+    def __init__(self, folders):
+        self.folders = list(folders)
+
+
+class FolderTreeScanner:
+    def __init__(self, cache, all_folders=None):
+        self._cache = cache
+        self._all_folders = list(all_folders) if all_folders is not None else None
+
+    async def get_cached_data(self, *_, **__):
+        return self._cache
+
+    async def get_all_folders(self):
+        if self._all_folders is None:
+            raise AssertionError("get_all_folders should not be called")
+        return list(self._all_folders)
+
+    def get_model_roots(self):
+        return ["/models/loras"]
+
+
+def _make_folder_tree_service(folders, all_folders=None):
+    cache = FolderTreeCache(folders)
+    scanner = FolderTreeScanner(cache, all_folders)
+    settings = StubSettings({})
+    return DummyService(
+        model_type="stub",
+        scanner=scanner,
+        metadata_class=BaseModelMetadata,
+        cache_repository=ModelCacheRepository(scanner),
+        filter_set=ModelFilterSet(settings),
+        search_strategy=SearchStrategy(),
+        settings_provider=settings,
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_unified_folder_tree_defaults_to_models_only_folders():
+    service = _make_folder_tree_service(["a/b"])
+
+    tree = await service.get_unified_folder_tree()
+
+    assert tree == {"a": {"b": {}}}
+
+
+@pytest.mark.asyncio
+async def test_get_unified_folder_tree_include_empty_uses_live_enumeration():
+    service = _make_folder_tree_service(["a/b"], ["a/b", "empty", "empty/dir"])
+
+    tree = await service.get_unified_folder_tree(include_empty=True)
+
+    assert tree == {"a": {"b": {}}, "empty": {"dir": {}}}
+
+
+@pytest.mark.asyncio
+async def test_get_folder_tree_include_empty_uses_live_enumeration():
+    service = _make_folder_tree_service(["a/b"], ["a/b", "empty"])
+
+    default_tree = await service.get_folder_tree("/models/loras")
+    include_empty_tree = await service.get_folder_tree(
+        "/models/loras", include_empty=True
+    )
+
+    assert default_tree == {"a": {"b": {}}}
+    assert include_empty_tree == {"a": {"b": {}}, "empty": {}}
+
+
+@pytest.mark.asyncio
+async def test_published_sort_triggers_one_backfill_before_full_pagination():
+    items = [
+        {
+            "model_name": name,
+            "file_name": name,
+            "file_path": f"/models/{name}.safetensors",
+            "folder": "root",
+            "civitai": {"publishedAt": published_at} if published_at else {},
+        }
+        for name, published_at in [
+            ("Oldest", "2023-01-01T00:00:00Z"),
+            ("Newest", "2025-01-01T00:00:00Z"),
+            ("Middle", "2024-01-01T00:00:00Z"),
+            ("Missing", None),
+            ("Invalid", "bad-date"),
+        ]
+    ]
+    scanner = StubCacheScanner(items)
+    service = DummyService(
+        model_type="stub",
+        scanner=scanner,
+        metadata_class=BaseModelMetadata,
+        cache_repository=ModelCacheRepository(scanner),
+        filter_set=PassThroughFilterSet(),
+        search_strategy=NoSearchStrategy(),
+        settings_provider=StubSettings({}),
+    )
+
+    await service.get_paginated_data(page=1, page_size=10, sort_by="name:asc")
+    assert scanner.backfill_calls == 0
+
+    names = []
+    for page in (1, 2, 3):
+        response = await service.get_paginated_data(
+            page=page,
+            page_size=2,
+            sort_by="published:desc",
+        )
+        names.extend(item["model_name"] for item in response["items"])
+
+    assert names == ["Newest", "Middle", "Oldest", "Missing", "Invalid"]
+    assert scanner.backfill_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_grouped_published_sort_uses_the_visible_representative():
+    items = [
+        {
+            "model_name": "Model A",
+            "file_name": "a-v1",
+            "file_path": "/models/a-v1.safetensors",
+            "folder": "root",
+            "civitai": {"modelId": 1, "id": 100, "publishedAt": "2020-01-01T00:00:00Z"},
+        },
+        {
+            "model_name": "Model B",
+            "file_name": "b-v1",
+            "file_path": "/models/b-v1.safetensors",
+            "folder": "root",
+            "civitai": {"modelId": 2, "id": 100, "publishedAt": "2021-01-01T00:00:00Z"},
+        },
+        {
+            "model_name": "Model A",
+            "file_name": "a-v2",
+            "file_path": "/models/a-v2.safetensors",
+            "folder": "root",
+            "civitai": {"modelId": 1, "id": 200},
+        },
+        {
+            "model_name": "Model B",
+            "file_name": "b-v2",
+            "file_path": "/models/b-v2.safetensors",
+            "folder": "root",
+            "civitai": {"modelId": 2, "id": 200, "publishedAt": "2022-01-01T00:00:00Z"},
+        },
+    ]
+    service = DummyService(
+        model_type="stub",
+        scanner=object(),
+        metadata_class=BaseModelMetadata,
+        cache_repository=StubRepository(items),
+        settings_provider=StubSettings({"version_grouping": "any"}),
+    )
+
+    response = await service.get_paginated_data(
+        page=1,
+        page_size=10,
+        sort_by="published:desc",
+        group_by_model=True,
+    )
+
+    assert [item["civitai"]["modelId"] for item in response["items"]] == [2, 1]
+    assert response["items"][0]["file_name"] == "b-v2"
+    assert response["items"][1]["file_name"] == "a-v2"

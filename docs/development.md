@@ -1,0 +1,121 @@
+# Development and Testing
+
+User documentation lives in the [project Wiki](https://github.com/willmiao/ComfyUI-Lora-Manager/wiki). This page covers local development and verification for contributors working with the source code.
+
+## Backend setup
+
+Install runtime and development dependencies:
+
+```bash
+pip install -r requirements.txt
+pip install -r requirements-dev.txt
+```
+
+Run all backend tests:
+
+```bash
+pytest
+```
+
+Run one file or test:
+
+```bash
+pytest tests/test_recipes.py
+pytest tests/test_recipes.py::test_function_name
+```
+
+Generate backend coverage reports:
+
+```bash
+COVERAGE_FILE=coverage/backend/.coverage pytest \
+  --cov=py \
+  --cov=standalone \
+  --cov-report=term-missing \
+  --cov-report=html:coverage/backend/html \
+  --cov-report=xml:coverage/backend/coverage.xml \
+  --cov-report=json:coverage/backend/coverage.json
+```
+
+HTML, XML, and JSON reports are written under `coverage/backend/`.
+
+## Frontend setup
+
+Install root and Vue widget dependencies:
+
+```bash
+npm install
+cd vue-widgets
+npm install
+cd ..
+```
+
+Run all frontend tests or only one suite:
+
+```bash
+npm test
+npm run test:js
+npm run test:vue
+```
+
+Generate frontend coverage:
+
+```bash
+npm run test:coverage
+```
+
+## Vue widgets
+
+From `vue-widgets/`:
+
+```bash
+npm run build
+npm run typecheck
+npm test
+```
+
+Use `npm run dev` for watch-mode builds during widget development. Production output is written to `web/comfyui/vue-widgets/`.
+
+## Localization
+
+After adding user-facing strings to `locales/en.json`, synchronize translation keys:
+
+```bash
+python scripts/sync_translation_keys.py
+```
+
+Keep the maintained JSON layout. New untranslated values in other locales are expected to remain `[TODO: Translate]` placeholders until the feature owner requests translations.
+
+## Windows-only bug reports
+
+Most Windows reports are not about the OS. Classify the symptom before reaching for a machine:
+
+| Symptom | Where it lives | How to reproduce off-Windows |
+| --- | --- | --- |
+| Path spelling (`\` vs `/`) | Data the backend hands the frontend | Feed the Windows spelling as a fixture. `os.path` is `ntpath` on Windows, so `ntpath.relpath` replays it on Linux |
+| Path semantics (case folding, drive letters, UNC, `MAX_PATH`, symlink privilege) | Backend branches on `os.sep` / `os.name` | `ntpath` / `PureWindowsPath` in unit tests; the `windows-latest` pytest job in `backend-tests.yml` runs the suite for real |
+| Subprocess, file locking, exit signals, console encoding | The real OS | A Windows box; `python standalone.py` is enough when ComfyUI itself is not involved |
+| Browser or OS UI (Edge, file pickers, IME) | The browser, not the OS | Any browser |
+
+Rules that keep the effort proportional:
+
+- Do not add a Windows vitest job to catch separator bugs. jsdom is host-OS agnostic, so the suite behaves identically; encode the Windows data shape as a fixture instead.
+- Do not treat WSL2 as Windows: `os.name == "posix"` there.
+- `folder_paths.recursive_search()` spells model names through `os.path.relpath`, and nothing between it and `/object_info` normalizes the separator, so native loader combos carry backslashes on Windows by contract. `get_input_subfolders()` does normalize; model filename lists do not.
+
+`scripts/e2e/windows_spelling/verify.mjs` is the worked example: it makes a Linux-hosted ComfyUI look like Windows by intercepting `/object_info` and the loader pool, then asserts subgraph boundary widget values against a real frontend. Run it against any instance that serves this plugin:
+
+```bash
+npm run test:e2e:windows-spelling
+npm run test:e2e:windows-spelling -- --expect=broken   # assert the pre-fix behaviour
+```
+
+The fixtures encode the current subgraph serialization, so a frontend schema change shows up as "no subgraph host node in the loaded graph". The check is manual by design: it needs a live ComfyUI, so it stays out of CI.
+
+## Documentation ownership
+
+- `README.md` is the project landing page and quick-start summary.
+- The Wiki is the canonical source for complete user guides, FAQs, and troubleshooting.
+- In-app Help and contextual settings links point to those Wiki guides rather than duplicating them.
+- `docs/` contains versioned technical references, node integration contracts, architecture notes, and development plans.
+
+When moving or renaming a Wiki page, update README links, `templates/components/modals/help_modal.html`, contextual settings links, Wiki `Home.md`, and Wiki `_Sidebar.md` together.

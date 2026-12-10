@@ -18,6 +18,7 @@ class LoraStackerLM:
                     "placeholder": "Search LoRAs to add...",
                     "tooltip": "Format: <lora:lora_name:strength> separated by spaces or punctuation",
                 }),
+                "loras": ("LORAS", {}),
             },
             "optional": FlexibleOptionalInputType(any_type),
         }
@@ -31,8 +32,8 @@ class LoraStackerLM:
     RETURN_NAMES = ("LORA_STACK", "trigger_words", "active_loras")
     FUNCTION = "stack_loras"
     
-    def stack_loras(self, text, **kwargs):
-        """Stacks multiple LoRAs based on the kwargs input without loading them."""
+    def stack_loras(self, text, loras, **kwargs):
+        """Stacks multiple LoRAs based on the widget input without loading them."""
         stack = []
         active_loras = []
         all_trigger_words = []
@@ -41,14 +42,15 @@ class LoraStackerLM:
         lora_stack = kwargs.get('lora_stack', None)
         if (lora_stack):
             stack.extend(lora_stack)
-            # Get trigger words from existing stack entries
-            for lora_path, _, _ in lora_stack:
-                lora_name = extract_lora_name(lora_path)
+            # Get trigger words from existing stack entries. A fourth element,
+            # when present, is that row's saved strength curve.
+            for stack_entry in lora_stack:
+                lora_name = extract_lora_name(stack_entry[0])
                 _, trigger_words = get_lora_info(lora_name)
                 all_trigger_words.extend(trigger_words)
         
-        # Process loras from kwargs with support for both old and new formats
-        loras_list = get_loras_list(kwargs)
+        # Process loras from the widget with support for both old and new formats
+        loras_list = get_loras_list({"loras": loras})
         for lora in loras_list:
             if not lora.get('active', False):
                 continue
@@ -61,16 +63,22 @@ class LoraStackerLM:
             # Get lora path and trigger words
             lora_path, trigger_words = get_lora_info(lora_name)
             
-            # Add to stack without loading
+            # Add to stack without loading. The optional fourth element carries
+            # this row's curve editor settings to the loader; rows without an
+            # enabled curve stay plain three-element tuples.
             # replace '/' with os.sep to avoid different OS path format
-            stack.append((lora_path.replace('/', os.sep), model_strength, clip_strength))
+            entry = (lora_path.replace('/', os.sep), model_strength, clip_strength)
+            curve = lora.get('curve')
+            if curve is True or (isinstance(curve, dict) and curve.get('enabled') is True):
+                stack.append(entry + (curve,))
+            else:
+                stack.append(entry)
             active_loras.append((lora_name, model_strength, clip_strength))
             
             # Add trigger words to collection
             all_trigger_words.extend(trigger_words)
         
-        # use ',, ' to separate trigger words for group mode
-        trigger_words_text = ",, ".join(all_trigger_words) if all_trigger_words else ""
+        trigger_words_text = ", ".join(all_trigger_words) if all_trigger_words else ""
         
         # Format active_loras with support for both formats
         formatted_loras = []

@@ -1,6 +1,8 @@
 from typing import Dict, Optional, Set, List
 import os
 
+from ..utils.constants import is_empty_placeholder_hash
+
 class ModelHashIndex:
     """Index for looking up models by hash or filename"""
     
@@ -81,6 +83,8 @@ class ModelHashIndex:
         # mapping. First-time registrations stay O(1).
         if autov3:
             autov3 = autov3.lower()
+            if is_empty_placeholder_hash(autov3):
+                autov3 = None
         if is_re_registration and (existing_hash != sha256 or autov3):
             stale_autov3_keys = [
                 key for key, mapped_path in self._autov3_to_path.items()
@@ -93,7 +97,7 @@ class ModelHashIndex:
 
     def add_autov3(self, autov3: str, file_path: str) -> None:
         """Add or update an AutoV3-only index entry (used when only AutoV3 is known)"""
-        if not autov3:
+        if not autov3 or is_empty_placeholder_hash(autov3):
             return
         autov3 = autov3.lower()
         self._autov3_to_path[autov3] = file_path
@@ -103,8 +107,25 @@ class ModelHashIndex:
         return os.path.splitext(os.path.basename(file_path))[0]
     
     def remove_by_path(self, file_path: str, hash_val: Optional[str] = None) -> None:
-        """Remove entry by file path"""
+        """Remove a path from the index.
+
+        ``hash_val`` is only a hint (callers pass the sha256 stored on the
+        cache row). The index and the cache can drift apart - a hash corrected
+        in place, a partially applied cache update - so a hint that does not
+        reference ``file_path`` is ignored in favour of the index's own
+        mapping. Every deletion below is membership-guarded: an inconsistent
+        index must never raise ``KeyError`` into the delete flow, because that
+        aborts the whole batch cache update and leaves deleted models listed.
+        """
         filename = self._get_filename_from_path(file_path)
+
+        if hash_val:
+            indexed_path = self._hash_to_path.get(hash_val)
+            duplicated = file_path in self._duplicate_hashes.get(hash_val, [])
+            if indexed_path != file_path and not duplicated:
+                hash_val = None
+        else:
+            hash_val = None
         
         # Find the hash for this file path
         if hash_val is None:
@@ -119,8 +140,9 @@ class ModelHashIndex:
                     hash_val = h
                     break
         
-        # If we didn't find a hash, nothing to do
+        # If we didn't find a hash, drop the path-keyed entries and stop
         if not hash_val:
+            self._remove_path_keyed_entries(file_path, filename)
             return
         
         # Update duplicates tracking for hash
@@ -151,19 +173,25 @@ class ModelHashIndex:
             else:
                 # No duplicates left, remove hash entry completely
                 del self._duplicate_hashes[hash_val]
-                del self._hash_to_path[hash_val]
+                if hash_val in self._hash_to_path:
+                    del self._hash_to_path[hash_val]
                 
                 # Remove corresponding filename entry if it points to this hash
                 if filename in self._filename_to_hash and self._filename_to_hash[filename] == hash_val:
                     del self._filename_to_hash[filename]
         else:
             # No duplicates, simply remove the hash entry
-            del self._hash_to_path[hash_val]
+            if hash_val in self._hash_to_path:
+                del self._hash_to_path[hash_val]
             
             # Remove corresponding filename entry if it points to this hash
             if filename in self._filename_to_hash and self._filename_to_hash[filename] == hash_val:
                 del self._filename_to_hash[filename]
         
+        self._remove_path_keyed_entries(file_path, filename)
+
+    def _remove_path_keyed_entries(self, file_path: str, filename: str) -> None:
+        """Drop every mapping that is keyed by a path rather than a hash."""
         # Update duplicates tracking for filename
         if filename in self._duplicate_filenames:
             # Remove the current path from duplicates
@@ -250,6 +278,8 @@ class ModelHashIndex:
     
     def has_hash(self, hash_value: str) -> bool:
         """Check if hash exists in index (SHA256, AutoV2, or AutoV3)"""
+        if is_empty_placeholder_hash(hash_value):
+            return False
         normalized = hash_value.lower()
         if normalized in self._hash_to_path:
             return True
@@ -261,6 +291,8 @@ class ModelHashIndex:
 
     def get_path(self, hash_value: str) -> Optional[str]:
         """Get file path for a hash (SHA256, AutoV2, or AutoV3)"""
+        if is_empty_placeholder_hash(hash_value):
+            return None
         normalized = hash_value.lower()
         path = self._hash_to_path.get(normalized)
         if path is not None:
@@ -277,10 +309,22 @@ class ModelHashIndex:
         return self._filename_to_hash.get(filename)
     
     def get_hash_by_filename(self, filename: str) -> Optional[str]:
-        """Get hash for a filename (bare basename or path-prefixed name)"""
-        if "/" in filename or "\\" in filename:
-            filename = os.path.splitext(os.path.basename(filename.replace("\\", "/")))[0]
-        return self._filename_to_hash.get(filename)
+        """Get hash for a filename (bare basename or path-prefixed name)
+
+        Callers pass several shapes: a bare stem ("my_lora"), a path-prefixed
+        stem ("sub/my_lora", the LoRA syntax emitted since #917), or a filename
+        that still carries its real extension. The index key is always the stem
+        of the basename, so try the name as-is first: a dot inside the stem is
+        content, not an extension ("x1.5" must not lose the ".5"). Only then
+        fall back to stripping one extension from names that still have one.
+        """
+        name = os.path.basename(filename.replace("\\", "/"))
+        hash_value = self._filename_to_hash.get(name)
+        if hash_value is None:
+            stem, extension = os.path.splitext(name)
+            if extension:
+                hash_value = self._filename_to_hash.get(stem)
+        return hash_value
     
     def clear(self) -> None:
         """Clear all entries"""

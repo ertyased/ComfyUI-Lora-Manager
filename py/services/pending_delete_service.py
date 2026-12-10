@@ -38,6 +38,8 @@ from typing import (
 )
 
 from ..utils.constants import PREVIEW_EXTENSIONS
+from ..utils.sidecar_paths import get_metadata_path, get_preview_path, get_sidecar_dir
+from ..utils.workflow_extraction import get_workflow_document_path
 from ..utils import settings_paths
 
 logger = logging.getLogger(__name__)
@@ -49,16 +51,41 @@ PENDING_DELETE_TTL_SECONDS = 20
 PENDING_DELETE_DIR_NAME = ".lm-pending-delete"
 # Manifest file name inside every batch directory.
 MANIFEST_FILE_NAME = "manifest.json"
+PENDING_DELETE_INDEX_FILE_NAME = "pending-delete-index.json"
+PENDING_DELETE_INDEX_VERSION = 1
 # Suffix appended when quarantining malformed/manifest-less batch dirs. The
 # quarantine is terminal: never re-renamed, never re-quarantined, never
 # deleted by the sweep.
 ORPHANED_SUFFIX = ".orphaned"
+
+
+def staging_dir_has_content(directory: str) -> bool:
+    """Whether a staging directory still holds a batch (or a quarantined one).
+
+    ``.lm-pending-delete`` is only a container: the batch dir inside it is what
+    carries the staged files, and the purge, the undo and the staging rollback
+    all remove it. An empty container left behind must not be mistaken for a
+    staged delete -- it used to make every later folder delete answer "A
+    deletion is still pending inside this folder" forever, with no undo window
+    to wait for and nothing in the UI to clear it (issue #1145 follow-up).
+
+    Quarantined batches (``*.orphaned``) are kept on purpose, so anything left
+    inside still counts. An unreadable directory counts as content too: never
+    delete over something we could not list.
+    """
+
+    try:
+        return bool(os.listdir(directory))
+    except OSError:
+        return True
+
 
 # Map scanner.model_type (singular) to the manifest page type values.
 _MODEL_TYPE_PAGE_MAP = {
     "lora": "loras",
     "checkpoint": "checkpoints",
     "embedding": "embeddings",
+    "other": "other",
 }
 
 # Module-level alias so tests can spy on timer task creation without patching
@@ -97,9 +124,13 @@ class PendingDeleteService:
         # every scanner is registered.
         self._known_roots: List[str] = []
         # MODEL batches only; recipe batches live in the fixed settings-dir
-        # parent. Registry access is short critical sections; the lock-free
-        # reconciliation scan registers concurrently.
+        # parent. Registry and persistent-index updates are serialized because
+        # the lock-free reconciliation scan registers concurrently. The index
+        # lets startup restore exact batch paths without walking model roots.
         self._known_batch_dirs: Dict[str, str] = {}
+        self._indexed_batch_dirs: Dict[str, str] = {}
+        self._index_loaded = False
+        self._index_reconciled = False
         self._registry_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
@@ -129,6 +160,7 @@ class PendingDeleteService:
         await self._opportunistic_purge()
 
         async with self._ops_lock:
+            batch_id = ""
             batch_dir: Optional[str] = None
             staged_pairs: List[Dict[str, Any]] = []
             try:
@@ -155,6 +187,10 @@ class PendingDeleteService:
                     os.path.abspath(target_dir), PENDING_DELETE_DIR_NAME, batch_id
                 )
                 os.makedirs(batch_dir, exist_ok=True)
+                # Persist the exact location before the first rename. A crash
+                # between the rename and manifest write must still leave a
+                # discoverable batch for the next startup sweep.
+                await self._remember_batch(batch_id, batch_dir)
 
                 staged_pairs = self._rename_artifacts_into_batch(
                     batch_dir, artifacts, staged_pairs
@@ -180,7 +216,6 @@ class PendingDeleteService:
                 )
                 self._write_manifest_atomic(batch_dir, manifest)
                 self._remember_root(root)
-                await self._remember_batch(batch_id, batch_dir)
                 # Arm the per-batch purge timer. Safe inside the lock: task
                 # creation does not await, and purge_batch re-reads the
                 # manifest's expires_at at fire time, so stale timers no-op.
@@ -199,6 +234,8 @@ class PendingDeleteService:
                 if batch_dir:
                     self._rollback_model_staging(batch_dir, staged_pairs)
                     self._remove_empty_dir(batch_dir)
+                    self._remove_empty_staging_parent(batch_dir)
+                    await self._forget_batch(batch_id)
                 return None
             except Exception as exc:  # defensive - never block the delete flow
                 logger.warning(
@@ -264,6 +301,7 @@ class PendingDeleteService:
                 if batch_dir:
                     self._rollback_recipe_staging(batch_dir, staged_pairs)
                     self._remove_empty_dir(batch_dir)
+                    self._remove_empty_staging_parent(batch_dir)
                 return None
             except Exception as exc:  # defensive - never block the delete flow
                 logger.warning(
@@ -274,17 +312,21 @@ class PendingDeleteService:
     async def merge_batches(self, batch_ids: Sequence[str]) -> Optional[str]:
         """Merge several batches into the first batch's manifest.
 
-        Winner is ``batch_ids[0]``. The staged files of losing batches are
-        MOVED (os.rename) into the winner's batch dir and their ``staged``
-        paths rewritten in the merged manifest BEFORE any loser dir is
-        removed. ``expires_at`` is re-anchored to ``now + TTL`` at merge time
-        and a FRESH purge timer is armed for the winner.
+        Winner is ``batch_ids[0]``. Merging is MANIFEST-ONLY: staged files
+        are NEVER moved, so the merge is a pure metadata operation with zero
+        data IO and is inherently cross-volume safe (no EXDEV, no rollback).
+        Every loser's entries are appended to the winner's manifest with
+        their ``staged`` paths unchanged (files keep living in the loser's
+        own batch dir - the sibling-of-model staging location), each loser
+        dir is recorded in the winner manifest's ``merged_sources``, and each
+        loser manifest is stamped ``merged_into`` so its own purge timer, a
+        post-restart sweep or a direct undo call no-op. ``expires_at`` is
+        re-anchored to ``now + TTL`` at merge time and a FRESH purge timer is
+        armed for the winner.
 
-        On any move failure every already-moved file is moved BACK and the
-        original batch dirs/manifests are left intact; ``None`` is returned so
-        callers fall back to the ``batch_ids`` array contract. Cross-volume
-        merges hit EXDEV here - expected and fine (the fallback is the normal
-        path for those bulks).
+        Returns the winner id, or ``None`` when the winner batch cannot be
+        resolved (callers then fall back to the ``batch_ids`` array
+        contract).
         """
         if not batch_ids:
             return None
@@ -298,77 +340,68 @@ class PendingDeleteService:
             if winner_manifest is None:
                 return None
 
-            # Track (entry, original_staged_path, loser_dir) for rollback.
-            moved: List[Tuple[Dict[str, Any], str, str]] = []
-            processed_losers: List[Tuple[str, str]] = []  # (loser_id, loser_dir)
-
-            try:
-                for loser_id in batch_ids[1:]:
-                    loser_dir = await self._find_batch_dir(loser_id)
-                    if not loser_dir or os.path.normpath(loser_dir) == os.path.normpath(
-                        winner_dir
-                    ):
+            # Build the merged manifest in memory: loser entries are appended
+            # with their staged paths UNCHANGED - no file moves, no IO, no
+            # EXDEV. Loser dirs remain as physical storage until the merged
+            # batch is undone or purged.
+            merged_sources: List[str] = []
+            seen_loser_dirs: Set[str] = set()
+            for loser_id in batch_ids[1:]:
+                loser_dir = await self._find_batch_dir(loser_id)
+                if not loser_dir or os.path.normpath(loser_dir) == os.path.normpath(
+                    winner_dir
+                ):
+                    continue
+                loser_abs = os.path.abspath(loser_dir)
+                if loser_abs in seen_loser_dirs:
+                    continue
+                seen_loser_dirs.add(loser_abs)
+                loser_manifest = self._read_manifest(loser_dir)
+                if loser_manifest is None:
+                    # Corrupted loser: leave it for the sweep to quarantine.
+                    continue
+                for entry in loser_manifest.get("entries") or []:
+                    if entry.get("restored"):
                         continue
-                    loser_manifest = self._read_manifest(loser_dir)
-                    if loser_manifest is None:
-                        # Corrupted loser: leave it for the sweep to quarantine.
+                    staged_path = entry.get("staged")
+                    if not staged_path or not os.path.exists(staged_path):
                         continue
-                    for entry in loser_manifest.get("entries") or []:
-                        if entry.get("restored"):
-                            continue
-                        staged_path = entry.get("staged")
-                        if not staged_path or not os.path.exists(staged_path):
-                            continue
-                        new_staged = os.path.join(
-                            winner_dir, os.path.basename(staged_path)
-                        )
-                        if os.path.exists(new_staged):
-                            # os.rename would silently overwrite the existing
-                            # staged file on POSIX - never drop a staged file.
-                            # Abort the merge so callers fall back to the
-                            # batch_ids array contract.
-                            raise OSError(
-                                f"Merge collision: {os.path.basename(staged_path)} "
-                                "already staged in winner batch"
-                            )
-                        os.rename(staged_path, new_staged)
-                        original_staged = entry["staged"]
-                        entry["staged"] = os.path.abspath(new_staged)
-                        winner_manifest["entries"].append(entry)
-                        moved.append((entry, original_staged, loser_dir))
-                    processed_losers.append((loser_id, loser_dir))
-            except OSError as exc:
-                logger.warning(
-                    "Merge of %s failed after moving files: %s; rolling back",
-                    list(batch_ids),
-                    exc,
-                )
-                self._rollback_merge_moves(moved)
-                return None
+                    winner_manifest["entries"].append(entry)
+                merged_sources.append(loser_abs)
 
-            # Re-anchor expiry and persist the merged manifest atomically.
+            # Re-anchor expiry and persist the merged manifest atomically - it
+            # becomes the ONLY source of truth for every merged file, wherever
+            # it physically lives.
             winner_manifest["expires_at"] = (
                 int(time.time()) + PENDING_DELETE_TTL_SECONDS
             )
+            if merged_sources:
+                winner_manifest["merged_sources"] = merged_sources
             try:
                 self._write_manifest_atomic(winner_dir, winner_manifest)
             except OSError as exc:
                 logger.warning(
-                    "Failed to write merged manifest for %s: %s; rolling back",
+                    "Failed to write merged manifest for %s: %s",
                     winner_id,
                     exc,
                 )
-                self._rollback_merge_moves(moved)
                 return None
 
-            # All moves committed: remove loser dirs (must be empty by now)
-            # and drop them from the registry. Skipped losers (missing /
-            # corrupted / same-dir) stay registered so the sweep still
-            # quarantines them, exactly as before the registry existed.
-            for loser_id, loser_dir in processed_losers:
-                self._remove_manifest(loser_dir)
-                self._remove_empty_dir(loser_dir)
-                await self._forget_batch(loser_id)
+            # Stamp each loser manifest so its own purge timer / a later sweep
+            # / a direct undo call no-op: the winner owns those files from
+            # here on. Best-effort coordination; a failed stamp only risks the
+            # loser being swept at its own (earlier) expiry after a restart.
+            for loser_dir in merged_sources:
+                try:
+                    self._mark_merged(loser_dir, winner_id)
+                except OSError as exc:  # pragma: no cover - best-effort
+                    logger.warning(
+                        "Failed to mark merged loser %s: %s", loser_dir, exc
+                    )
+
+            # Losers are no longer independently managed.
+            for loser_dir in merged_sources:
+                await self._forget_batch(os.path.basename(loser_dir))
             await self._remember_batch(winner_id, winner_dir)
 
             # Arm a fresh purge timer for the winner with the re-anchored
@@ -396,6 +429,16 @@ class PendingDeleteService:
             manifest = self._read_manifest(batch_dir)
             if manifest is None:
                 raise ValueError(f"Manifest missing for batch {batch_id}")
+
+            merged_into = manifest.get("merged_into")
+            if merged_into:
+                # The batch was merged into another batch: its staged files
+                # are owned by the winner's manifest. Undo via the winner so
+                # the whole merged batch stays consistent.
+                raise ValueError(
+                    f"Batch {batch_id} was merged into batch {merged_into}; "
+                    "undo that batch instead"
+                )
 
             if manifest.get("state") == "restored":
                 return self._undo_result(manifest)
@@ -447,28 +490,41 @@ class PendingDeleteService:
             # Remove the manifest + batch dir only after all entries restored.
             self._remove_manifest(batch_dir)
             self._remove_empty_dir(batch_dir)
+            self._remove_empty_staging_parent(batch_dir)
             await self._forget_batch(batch_id)
+            # Clean up merged loser dirs (their staged files were restored
+            # above) and drop them from the registry too.
+            for loser_id in self._remove_merged_batch_dirs(manifest):
+                await self._forget_batch(loser_id)
 
             logger.info("Restored pending-delete batch %s", batch_id)
             return self._undo_result(manifest)
 
-    async def purge_expired(self, scan_roots: bool = False) -> int:
+    async def purge_expired(
+        self, scan_roots: bool = False, startup: bool = False
+    ) -> int:
         """Purge every expired batch.
 
         Default (registry-only): iterates a SNAPSHOT of the in-process MODEL
         batch registry plus a shallow check of the fixed recipe staging
-        parent - cheap, no tree walk per delete. With ``scan_roots=True``
-        (startup sweep only) a reconciliation pass re-discovers every batch
-        on disk under the model roots and registers it FIRST, so crash
-        leftovers and externally created batches are covered too.
+        parent - cheap, no tree walk per delete. With ``scan_roots=True`` an
+        explicit reconciliation pass re-discovers every batch on disk under
+        the model roots. Startup instead restores the persistent batch index
+        and only falls back to that full walk when no completed reconciliation
+        has been recorded (notably on the first run after upgrading).
 
         Lock-free by design: delegates each batch to :meth:`purge_batch`,
         which acquires the ops lock. Never call this while holding the ops
         lock.
         """
         purged = 0
-        if scan_roots:
+        if startup:
+            if await self._restore_persistent_batches():
+                await self._reconcile_scan_roots()
+                await self._mark_index_reconciled()
+        elif scan_roots:
             await self._reconcile_scan_roots()
+            await self._mark_index_reconciled()
         # MODEL batches: snapshot so purge_batch can remove entries
         # mid-iteration without a dict-changed-size error.
         batch_ids: List[str] = [
@@ -493,23 +549,60 @@ class PendingDeleteService:
     async def _reconcile_scan_roots(self) -> None:
         """Register every pending-delete batch found under the model roots.
 
-        Runs at startup (``purge_expired(scan_roots=True)``) to re-discover
-        batches left over from a previous process or created externally.
         Registers ALL non-orphaned batch dirs regardless of manifest validity:
         malformed/manifest-less dirs must reach ``_purge_batch_dir`` so it can
         QUARANTINE them (preserving the pre-registry sweep semantics). The
         walk only descends into dirs literally named ``.lm-pending-delete``,
         so false positives are structurally limited.
+
+        The filesystem walk itself runs in a worker thread so a large or slow
+        library cannot block the event loop at startup; only the (rare) batch
+        registration awaits run on the loop.
+        """
+        roots = await self._get_all_model_roots()
+        started_at = time.monotonic()
+        loop = asyncio.get_event_loop()
+        staging_parents, directories_visited = await loop.run_in_executor(
+            None,  # Use default thread pool
+            self._collect_staging_parents,  # Run the tree walk off the loop
+            roots,
+        )
+        for staging_parent in staging_parents:
+            await self._register_batch_candidates(staging_parent)
+        logger.info(
+            "Pending-delete reconciliation scanned %d directories under %d "
+            "roots in %.1fs; found %d staging directories",
+            directories_visited,
+            len(roots),
+            time.monotonic() - started_at,
+            len(staging_parents),
+        )
+
+    def _collect_staging_parents(
+        self, roots: Sequence[str]
+    ) -> Tuple[List[str], int]:
+        """Walk every model root and return staging dirs and directories seen.
+
+        Pure synchronous filesystem discovery with no awaits: walks with
+        ``followlinks=True, topdown=True``, prunes symlink cycles via a
+        per-root ``visited`` realpath set (realpath is used ONLY for this
+        dedup set - the returned paths are the unresolved business paths),
+        filters out :func:`_is_excluded_dir` dirs, and collects every dir
+        named ``.lm-pending-delete`` (including the case where a model root
+        itself is one). Results are returned in walk order.
         """
         from .model_scanner import _is_excluded_dir
 
-        for root in await self._get_all_model_roots():
+        staging_parents: List[str] = []
+        directories_visited = 0
+        for root in roots:
             if not os.path.isdir(root):
                 continue
             visited: Set[str] = set()
             for dirpath, dirnames, _files in os.walk(
                 root, followlinks=True, topdown=True
             ):
+                directories_visited += 1
                 real_dir = os.path.realpath(dirpath)
                 if real_dir in visited:
                     # Symlink cycle: prune descent and move on.
@@ -518,21 +611,20 @@ class PendingDeleteService:
                 visited.add(real_dir)
                 if os.path.basename(dirpath) == PENDING_DELETE_DIR_NAME:
                     # The current dir IS a staging parent (reachable only when
-                    # a model root itself is one): register its batches.
-                    await self._register_batch_candidates(dirpath)
+                    # a model root itself is one): collect its batches.
+                    staging_parents.append(dirpath)
                     dirnames[:] = []
                     continue
                 next_dirs: List[str] = []
                 for name in dirnames:
                     if name == PENDING_DELETE_DIR_NAME:
-                        await self._register_batch_candidates(
-                            os.path.join(dirpath, name)
-                        )
+                        staging_parents.append(os.path.join(dirpath, name))
                     elif _is_excluded_dir(name):
                         continue
                     else:
                         next_dirs.append(name)
                 dirnames[:] = next_dirs
+        return staging_parents, directories_visited
 
     async def _register_batch_candidates(self, staging_parent: str) -> None:
         """Register every non-orphaned batch subdir of a staging parent."""
@@ -540,7 +632,13 @@ class PendingDeleteService:
             if name.endswith(ORPHANED_SUFFIX):
                 # Quarantine is terminal - never re-register.
                 continue
-            await self._remember_batch(name, os.path.join(staging_parent, name))
+            try:
+                await self._remember_batch(name, os.path.join(staging_parent, name))
+            except OSError as exc:
+                # Keep the in-memory registration and retry the complete index
+                # write after reconciliation. Failure there leaves the on-disk
+                # state unreconciled, forcing another safe scan next startup.
+                logger.warning("Failed to index pending-delete batch %s: %s", name, exc)
 
     async def purge_batch(self, batch_id: str) -> None:
         """Purge one batch. Silent no-op for missing/undone/not-yet-expired.
@@ -573,19 +671,159 @@ class PendingDeleteService:
         if root and root not in self._known_roots:
             self._known_roots.append(root)
 
-    async def _remember_batch(self, batch_id: str, batch_dir: str) -> None:
-        """Register a MODEL batch in the in-process registry (idempotent).
+    def _pending_delete_index_path(self) -> str:
+        return os.path.join(
+            settings_paths.get_settings_dir(create=True),
+            PENDING_DELETE_INDEX_FILE_NAME,
+        )
 
-        Short critical section (dict mutation only, no I/O while holding the
-        lock) so the lock-free reconciliation scan can register concurrently.
+    def _read_persistent_index(self) -> Tuple[bool, Dict[str, str]]:
+        index_path = self._pending_delete_index_path()
+        try:
+            with open(index_path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except FileNotFoundError:
+            return False, {}
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning(
+                "Could not read pending-delete index at %s: %s; "
+                "startup will reconcile model roots",
+                index_path,
+                exc,
+            )
+            return False, {}
+        if not isinstance(payload, dict):
+            logger.warning("Invalid pending-delete index at %s", index_path)
+            return False, {}
+        raw_batches = payload.get("batches")
+        batches: Dict[str, str] = {}
+        valid_batches = isinstance(raw_batches, dict)
+        if isinstance(raw_batches, dict):
+            for batch_id, batch_dir in raw_batches.items():
+                if (
+                    isinstance(batch_id, str)
+                    and batch_id
+                    and isinstance(batch_dir, str)
+                    and os.path.isabs(batch_dir)
+                    and os.path.basename(batch_dir) == batch_id
+                    and os.path.basename(os.path.dirname(batch_dir))
+                    == PENDING_DELETE_DIR_NAME
+                ):
+                    batches[batch_id] = batch_dir
+                else:
+                    valid_batches = False
+        reconciled = (
+            valid_batches
+            and payload.get("version") == PENDING_DELETE_INDEX_VERSION
+            and payload.get("reconciled") is True
+        )
+        return reconciled, batches
+
+    def _ensure_index_loaded(self) -> None:
+        if self._index_loaded:
+            return
+        self._index_reconciled, self._indexed_batch_dirs = (
+            self._read_persistent_index()
+        )
+        self._index_loaded = True
+
+    def _write_persistent_index(self) -> None:
+        index_path = self._pending_delete_index_path()
+        index_dir = os.path.dirname(index_path)
+        payload = {
+            "version": PENDING_DELETE_INDEX_VERSION,
+            "reconciled": self._index_reconciled,
+            "batches": self._indexed_batch_dirs,
+        }
+        fd, temp_path = tempfile.mkstemp(
+            dir=index_dir, prefix=".pending-delete-index-", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, ensure_ascii=False)
+            os.replace(temp_path, index_path)
+        except BaseException:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            raise
+
+    async def _restore_persistent_batches(self) -> bool:
+        """Restore indexed model batches; return whether a full scan is needed."""
+        async with self._registry_lock:
+            self._ensure_index_loaded()
+            existing: Dict[str, str] = {}
+            for batch_id, batch_dir in self._indexed_batch_dirs.items():
+                if os.path.isdir(batch_dir):
+                    existing[batch_id] = batch_dir
+                else:
+                    logger.debug(
+                        "Dropping stale pending-delete index entry %s: %s",
+                        batch_id,
+                        batch_dir,
+                    )
+            if existing != self._indexed_batch_dirs:
+                self._indexed_batch_dirs = existing
+                try:
+                    self._write_persistent_index()
+                except OSError as exc:
+                    logger.warning("Failed to prune pending-delete index: %s", exc)
+            self._known_batch_dirs.update(existing)
+            needs_full_scan = not self._index_reconciled
+            logger.info(
+                "Pending-delete startup restored %d indexed batches%s",
+                len(existing),
+                "; full root reconciliation required" if needs_full_scan else "",
+            )
+            return needs_full_scan
+
+    async def _mark_index_reconciled(self) -> None:
+        async with self._registry_lock:
+            self._ensure_index_loaded()
+            self._index_reconciled = True
+            try:
+                self._write_persistent_index()
+            except OSError as exc:
+                self._index_reconciled = False
+                logger.warning(
+                    "Failed to mark pending-delete index reconciled: %s; "
+                    "the next startup will retry the full scan",
+                    exc,
+                )
+
+    async def _remember_batch(self, batch_id: str, batch_dir: str) -> None:
+        """Register and persist a MODEL batch (idempotent).
+
+        Stage calls this before moving files, so persistence failures abort
+        staging while all artifacts are still at their original paths.
         """
         async with self._registry_lock:
+            self._ensure_index_loaded()
             self._known_batch_dirs[batch_id] = batch_dir
+            if self._indexed_batch_dirs.get(batch_id) == batch_dir:
+                return
+            self._indexed_batch_dirs[batch_id] = batch_dir
+            self._write_persistent_index()
 
     async def _forget_batch(self, batch_id: str) -> None:
-        """Remove a MODEL batch from the in-process registry (idempotent)."""
+        """Forget a MODEL batch and prune its persistent index entry."""
         async with self._registry_lock:
+            self._ensure_index_loaded()
             self._known_batch_dirs.pop(batch_id, None)
+            if batch_id not in self._indexed_batch_dirs:
+                return
+            self._indexed_batch_dirs.pop(batch_id, None)
+            try:
+                self._write_persistent_index()
+            except OSError as exc:
+                # A stale on-disk entry is safe: startup checks existence before
+                # registering it, and never falls back to a tree walk for it.
+                logger.warning(
+                    "Failed to prune pending-delete batch %s from index: %s",
+                    batch_id,
+                    exc,
+                )
 
     async def _registered_batch_dirs(self) -> List[Tuple[str, str]]:
         """Return a SNAPSHOT of (batch_id, batch_dir) registry pairs.
@@ -634,14 +872,29 @@ class PendingDeleteService:
         """Enumerate existing artifacts exactly like delete_model_artifacts."""
         main_extension = ".safetensors" if main_extension is None else main_extension
         main_file = f"{file_name}{main_extension}" if main_extension else file_name
-        patterns = [main_file, f"{file_name}.metadata.json"]
-        for ext in PREVIEW_EXTENSIONS:
-            patterns.append(f"{file_name}{ext}")
+        model_path = os.path.join(target_dir, main_file)
 
         artifacts: List[str] = []
+        main_path = os.path.abspath(model_path)
+        if os.path.exists(main_path):
+            artifacts.append(main_path)
+
+        # Sidecars/previews live in the sidecar dir (the model's own dir in
+        # alongside mode, the centralized mirror otherwise).
+        sidecar_dir = get_sidecar_dir(model_path)
+        patterns = [os.path.basename(get_metadata_path(model_path))]
+        patterns.append(os.path.basename(get_workflow_document_path(model_path)))
+        for ext in PREVIEW_EXTENSIONS:
+            patterns.append(os.path.basename(get_preview_path(model_path, ext)))
+
+        seen = {os.path.normcase(main_path)}
         for pattern in patterns:
-            path = os.path.abspath(os.path.join(target_dir, pattern))
+            path = os.path.abspath(os.path.join(sidecar_dir, pattern))
+            # Companion patterns may overlap the main artifact; stage each path once.
+            if os.path.normcase(path) in seen:
+                continue
             if os.path.exists(path):
+                seen.add(os.path.normcase(path))
                 artifacts.append(path)
         return artifacts
 
@@ -659,7 +912,9 @@ class PendingDeleteService:
         """
         for original_path in artifacts:
             staged_path = os.path.join(batch_dir, os.path.basename(original_path))
-            os.rename(original_path, staged_path)
+            # EXDEV-tolerant: centralized sidecars may live on a different
+            # filesystem than the staging batch dir under the model root.
+            self._restore_file(original_path, staged_path)
             staged_pairs.append(
                 {
                     "staged": os.path.abspath(staged_path),
@@ -701,13 +956,14 @@ class PendingDeleteService:
         return staged_pairs
 
     def _restore_file(self, staged_path: str, original_path: str) -> None:
-        """Restore a staged file to its original path, tolerating EXDEV.
+        """Move a file between staging and library paths, tolerating EXDEV.
 
         ``os.rename`` is atomic and preferred (model staging and most recipe
         restores are same-volume). Recipe staging copies into the settings-dir
-        staging parent, which may live on a DIFFERENT filesystem than the
-        recipes dir; rename then raises EXDEV. Fall back to ``shutil.copy2`` +
-        ``os.remove`` so the bytes are restored and the staged copy removed.
+        staging parent, and centralized sidecars live under the configured
+        sidecar root; both may live on a DIFFERENT filesystem than the target
+        dir, so rename can raise EXDEV. Fall back to ``shutil.copy2`` +
+        ``os.remove`` so the bytes are moved and the source copy removed.
         """
         try:
             os.rename(staged_path, original_path)
@@ -729,7 +985,10 @@ class PendingDeleteService:
             if not os.path.exists(staged_path):
                 continue
             try:
-                os.rename(staged_path, original_path)
+                # EXDEV-tolerant: centralized sidecars may have been copied
+                # across filesystems into staging, so plain os.rename would
+                # fail here and strand the only copy.
+                self._restore_file(staged_path, original_path)
             except OSError as exc:  # pragma: no cover - best-effort rollback
                 logger.warning(
                     "Failed to roll back staged file %s -> %s: %s",
@@ -754,25 +1013,36 @@ class PendingDeleteService:
                     "Failed to remove staged copy %s: %s", staged_path, exc
                 )
 
-    def _rollback_merge_moves(
-        self, moved: Sequence[Tuple[Dict[str, Any], str, str]]
-    ) -> None:
-        """Move already-merged files back to their original loser batch dirs."""
-        for _entry, original_staged, _loser_dir in reversed(list(moved)):
-            current = _entry.get("staged")
-            if not current or not original_staged:
+    def _mark_merged(self, loser_dir: str, winner_id: str) -> None:
+        """Stamp ``merged_into`` on a loser manifest (best-effort).
+
+        The stamp makes the loser's own purge timer, post-restart sweeps and
+        direct undo calls no-op, so the winner's merged batch stays the only
+        owner of the loser's staged files until it is undone or purged.
+        """
+        loser_manifest = self._read_manifest(loser_dir)
+        if loser_manifest is None:
+            return
+        loser_manifest["merged_into"] = winner_id
+        self._write_manifest_atomic(loser_dir, loser_manifest)
+
+    def _remove_merged_batch_dirs(self, manifest: Dict[str, Any]) -> List[str]:
+        """Remove merged loser batch dirs once their files were handled.
+
+        Called after a merged batch has been fully undone or purged: each
+        loser manifest (stamped ``merged_into``) and its now-empty dir are
+        removed so the sweep never quarantines an orphaned staging dir.
+        Best-effort - returns the removed batch ids for registry cleanup.
+        """
+        removed: List[str] = []
+        for src in manifest.get("merged_sources") or []:
+            if not isinstance(src, str) or not src:
                 continue
-            if not os.path.exists(current):
-                continue
-            try:
-                os.rename(current, original_staged)
-            except OSError as exc:  # pragma: no cover - best-effort rollback
-                logger.warning(
-                    "Failed to roll back merge move %s -> %s: %s",
-                    current,
-                    original_staged,
-                    exc,
-                )
+            self._remove_manifest(src)
+            self._remove_empty_dir(src)
+            self._remove_empty_staging_parent(src)
+            removed.append(os.path.basename(src))
+        return removed
 
     def _purge_batch_dir(self, batch_dir: str) -> bool:
         """Purge one batch dir. Returns True when the batch was purged/removed."""
@@ -781,10 +1051,24 @@ class PendingDeleteService:
 
         manifest = self._read_manifest(batch_dir)
         if manifest is None:
+            if not staging_dir_has_content(batch_dir):
+                # Crash leftover: the batch dir was created but nothing was ever
+                # staged into it. Quarantining an empty directory would leave a
+                # container that blocks folder deletion for good.
+                self._remove_empty_dir(batch_dir)
+                self._remove_empty_staging_parent(batch_dir)
+                return True
             # Corrupted or manifest-less batch: quarantine, NEVER delete the
             # staged files (they may be the only copy of the user's data).
             self._quarantine_batch_dir(batch_dir)
             return True
+
+        if manifest.get("merged_into"):
+            # Merged into another batch: the winner owns these staged files.
+            # The loser's own purge timer / post-restart sweep must not remove
+            # them early (the winner re-anchored the merged expiry to give the
+            # whole bulk one undo window).
+            return False
 
         if manifest.get("state") == "restored":
             return False
@@ -817,6 +1101,8 @@ class PendingDeleteService:
 
         self._remove_manifest(batch_dir)
         self._remove_empty_dir(batch_dir)
+        self._remove_empty_staging_parent(batch_dir)
+        self._remove_merged_batch_dirs(manifest)
         return True
 
     def _quarantine_batch_dir(self, batch_dir: str) -> str:
@@ -931,6 +1217,7 @@ class PendingDeleteService:
             "get_lora_scanner",
             "get_checkpoint_scanner",
             "get_embedding_scanner",
+            "get_other_scanner",
         ):
             getter = getattr(ServiceRegistry, getter_name, None)
             if not callable(getter):
@@ -1061,6 +1348,18 @@ class PendingDeleteService:
             os.rmdir(directory)
         except OSError as exc:
             logger.debug("Directory %s not empty or missing: %s", directory, exc)
+
+    def _remove_empty_staging_parent(self, batch_dir: str) -> None:
+        """Drop the staging container once its last batch is gone.
+
+        Only an empty ``.lm-pending-delete`` directory is removed (``rmdir``
+        refuses anything else), and only when the path really is one, so a model
+        folder is never at risk.
+        """
+        parent = os.path.dirname(batch_dir)
+        if os.path.basename(parent) != PENDING_DELETE_DIR_NAME:
+            return
+        self._remove_empty_dir(parent)
 
     def _new_batch_id(self) -> str:
         return uuid.uuid4().hex

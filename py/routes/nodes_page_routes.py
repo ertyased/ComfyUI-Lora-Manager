@@ -6,6 +6,7 @@ from aiohttp import web
 from ..config import config
 from ..services.server_i18n import server_i18n
 from ..services.settings_manager import get_settings_manager
+from ..utils.url_utils import relative_root_prefix
 
 
 class NodesPageRoutes:
@@ -21,6 +22,7 @@ class NodesPageRoutes:
             settings=settings,
             request=request,
             t=server_i18n.get_translation,
+            rel_prefix=relative_root_prefix(request.path),
         )
         return web.Response(text=rendered, content_type="text/html")
 

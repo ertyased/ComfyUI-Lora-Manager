@@ -1,5 +1,6 @@
 import pytest
 from py.services.model_hash_index import ModelHashIndex
+from py.utils.constants import EMPTY_HASH_SHA256
 
 
 class TestModelHashIndexRemoveByPath:
@@ -75,6 +76,44 @@ class TestModelHashIndexRemoveByPath:
         # The remaining path is promoted to _hash_to_path, duplicates cleared
         assert "abc123" not in index._duplicate_hashes
         assert index._hash_to_path.get("abc123") == "/a/model.safetensors"
+
+    def test_remove_by_path_ignores_stale_hash_hint(self):
+        """A hash hint that does not reference the path must not raise.
+
+        The cache row's sha256 and the index can drift apart (a hash corrected
+        in place, a partially applied cache update). The delete flow passes the
+        cache row's hash as a hint; a mismatch used to raise KeyError and abort
+        the whole batch cache update (issue #1154).
+        """
+        index = ModelHashIndex()
+        index.add_entry("oldhash", "/models/lora.safetensors")
+
+        # Cache row says "newhash"; the index still files the path under
+        # "oldhash".
+        index.remove_by_path("/models/lora.safetensors", "newhash")
+
+        assert len(index) == 0
+        assert "oldhash" not in index._hash_to_path
+
+    def test_remove_by_path_tolerates_unknown_hash_and_path(self):
+        index = ModelHashIndex()
+        index.add_entry("abc123", "/models/lora.safetensors")
+
+        # Neither the hash nor the path is known: must be a no-op, not a raise.
+        index.remove_by_path("/models/other.safetensors", "deadbeef")
+        index.remove_by_path("/models/other.safetensors", "deadbeef")
+
+        assert len(index) == 1
+        assert index._hash_to_path.get("abc123") == "/models/lora.safetensors"
+
+    def test_remove_by_path_clears_autov3_for_unknown_path(self):
+        """Path-keyed entries are dropped even when no hash mapping exists."""
+        index = ModelHashIndex()
+        index.add_autov3("autov3value", "/models/lora.safetensors")
+
+        index.remove_by_path("/models/lora.safetensors")
+
+        assert index.get_all_autov3() == {}
 
 
 class TestModelHashIndexGetDuplicateFilenames:
@@ -253,3 +292,79 @@ class TestModelHashIndexAutov3:
         assert index.has_hash("abcdef123456") is False
         assert index.get_path("fedcba654321") == "/models/ckpt.safetensors"
         assert index.get_all_autov3() == {"fedcba654321": "/models/ckpt.safetensors"}
+
+
+class TestModelHashIndexEmptyPlaceholder:
+    def test_add_autov3_rejects_empty_placeholder(self):
+        index = ModelHashIndex()
+        index.add_autov3("e3b0c44298fc", "/models/lora.safetensors")
+        assert "e3b0c44298fc" not in index.get_all_autov3()
+
+    def test_add_entry_rejects_empty_placeholder_autov3(self):
+        index = ModelHashIndex()
+        index.add_entry("abc123", "/models/lora.safetensors", autov3="e3b0c44298fc")
+        assert "e3b0c44298fc" not in index.get_all_autov3()
+
+    def test_has_hash_false_for_placeholder(self):
+        index = ModelHashIndex()
+        index.add_entry("abc123", "/models/lora.safetensors")
+        assert not index.has_hash("e3b0c44298")
+        assert not index.has_hash("e3b0c44298fc")
+        assert not index.has_hash(EMPTY_HASH_SHA256)
+
+    def test_get_path_none_for_placeholder(self):
+        index = ModelHashIndex()
+        index.add_entry("abc123", "/models/lora.safetensors")
+        assert index.get_path("e3b0c44298") is None
+        assert index.get_path("e3b0c44298fc") is None
+        assert index.get_path(EMPTY_HASH_SHA256) is None
+
+    def test_placeholder_autov3_does_not_clobber_existing_mapping(self):
+        # Registering a path with a placeholder autov3 must not replace or
+        # clear autov3 mappings already registered for other paths.
+        index = ModelHashIndex()
+        index.add_entry("a" * 64, "/models/real.safetensors", autov3="abcdef123456")
+        index.add_entry("b" * 64, "/models/other.safetensors", autov3="e3b0c44298fc")
+        assert index.get_path("abcdef123456") == "/models/real.safetensors"
+        assert index.get_all_autov3() == {"abcdef123456": "/models/real.safetensors"}
+
+
+class TestGetHashByFilename:
+    def test_path_prefixed_dotted_stem_resolves(self):
+        # The lookup name arrives without its extension but with the subfolder
+        # prefix; a dot inside the stem is content, not an extension.
+        index = ModelHashIndex()
+        index.add_entry("a" * 64, "/models/Anima/Concept/Anima-protect-x1.5.safetensors")
+        assert (
+            index.get_hash_by_filename("Anima/Concept/Anima-protect-x1.5") == "a" * 64
+        )
+
+    def test_windows_path_prefix_resolves(self):
+        index = ModelHashIndex()
+        index.add_entry(
+            "b" * 64, "/models/Anima/Concept/rimworld_pawn.Copy.safetensors"
+        )
+        assert (
+            index.get_hash_by_filename("Anima\\Concept\\rimworld_pawn.Copy") == "b" * 64
+        )
+
+    def test_path_prefixed_name_with_extension_resolves(self):
+        index = ModelHashIndex()
+        index.add_entry("c" * 64, "/models/sub/my_lora.safetensors")
+        assert index.get_hash_by_filename("sub/my_lora.safetensors") == "c" * 64
+
+    def test_bare_name_with_extension_resolves(self):
+        index = ModelHashIndex()
+        index.add_entry("d" * 64, "/models/my_lora.safetensors")
+        assert index.get_hash_by_filename("my_lora.safetensors") == "d" * 64
+
+    def test_bare_stem_still_resolves(self):
+        index = ModelHashIndex()
+        index.add_entry("e" * 64, "/models/my_lora.safetensors")
+        assert index.get_hash_by_filename("my_lora") == "e" * 64
+
+    def test_unknown_name_returns_none(self):
+        index = ModelHashIndex()
+        index.add_entry("f" * 64, "/models/my_lora.safetensors")
+        assert index.get_hash_by_filename("sub/missing") is None
+        assert index.get_hash_by_filename("missing.safetensors") is None

@@ -1,4 +1,12 @@
 import { app } from "../../scripts/app.js";
+import { lmUrl } from "./base_path.js";
+import { openComfyUISettingsDialog } from "./comfy_settings_dialog.js";
+import {
+    applyLmAccent,
+    LM_THEME_ACCENT_DEFAULT,
+    LM_THEME_ACCENT_SETTING_ID,
+    renderLmAccentSetting,
+} from "./lm_theme.js";
 
 // ============================================================================
 // Setting IDs and Defaults
@@ -31,6 +39,12 @@ const TAG_SPACE_REPLACEMENT_DEFAULT = false;
 const USAGE_STATISTICS_SETTING_ID = "loramanager.usage_statistics";
 const USAGE_STATISTICS_DEFAULT = true;
 
+const ANIMA_LORA_BLOCK_REMAP_SETTING_ID = "loramanager.anima_lora_block_remap";
+const ANIMA_LORA_BLOCK_REMAP_DEFAULT = "warn";
+const ANIMA_LORA_BLOCK_REMAP_OPTION_SKIP = "skip";
+const ANIMA_LORA_BLOCK_REMAP_OPTION_WARN = "warn";
+const ANIMA_LORA_BLOCK_REMAP_OPTION_OFF = "off";
+
 const NEW_TAB_TEMPLATE_ID = "loramanager.new_tab_template";
 const NEW_TAB_TEMPLATE_DEFAULT = "Default";
 
@@ -41,6 +55,52 @@ const STRENGTH_STEP_DEFAULT = 0.05;
 
 const LORA_ACTIVE_FILTERS_AUTOCOMPLETE_SETTING_ID = "loramanager.lora_active_filters_autocomplete";
 const LORA_ACTIVE_FILTERS_AUTOCOMPLETE_DEFAULT = false;
+
+const OPEN_COMFYUI_SETTINGS_MESSAGE = "lm:open-comfy-settings";
+const OPEN_COMFYUI_SETTINGS_QUERY = "lm_open_settings";
+const COMFYUI_SETTINGS_CHANNEL = "lm:comfyui-settings";
+const DISCOVER_COMFYUI_SETTINGS_MESSAGE = "lm:discover-comfyui-settings";
+const COMFYUI_SETTINGS_AVAILABLE_MESSAGE = "lm:comfyui-settings-available";
+
+// Node widget rows keep their own label preference. It is a ComfyUI setting
+// because it changes how a node renders, and it is deliberately independent of
+// the LoRA Manager browser's `model_name_display`: one governs cards you read
+// while browsing, the other names what a graph will load. Default is the file
+// name, so existing behavior does not change.
+const NODE_LORA_NAME_DISPLAY_SETTING_ID = "loramanager.node_lora_name_display";
+const NODE_LORA_NAME_DISPLAY_OPTION_FILE_NAME = "File Name";
+const NODE_LORA_NAME_DISPLAY_OPTION_MODEL_NAME = "Model Name";
+const NODE_LORA_NAME_DISPLAY_DEFAULT = "file_name";
+
+const NODE_LORA_THUMBNAILS_SETTING_ID = "loramanager.node_lora_thumbnails";
+const NODE_LORA_THUMBNAILS_DEFAULT = true;
+
+// Row chrome the widget menu can show or hide. Each control is its own boolean
+// setting so the in-node menu and the settings dialog write the same value:
+// the menu is a shortcut, not a second store. Hiding a control never removes
+// its alternative path (keyboard shortcuts, the row context menu, this menu).
+const NODE_LORA_CONTROLS = {
+    strengthSteppers: {
+        id: "loramanager.node_lora_show_strength_steppers",
+        defaultValue: true,
+    },
+    curveButton: {
+        id: "loramanager.node_lora_show_curve_button",
+        defaultValue: true,
+    },
+    clipExpand: {
+        id: "loramanager.node_lora_show_clip_expand",
+        defaultValue: true,
+    },
+    reorderHandle: {
+        id: "loramanager.node_lora_show_reorder_handle",
+        defaultValue: true,
+    },
+    removeButton: {
+        id: "loramanager.node_lora_show_remove_button",
+        defaultValue: false,
+    },
+};
 
 // ============================================================================
 // Helper Functions
@@ -55,7 +115,7 @@ const loadWorkflowOptions = async () => {
         return;
     }
     try {
-        const response = await fetch("/api/lm/example-workflows");
+        const response = await fetch(lmUrl("/api/lm/example-workflows"));
         const data = await response.json();
         if (data.success && data.workflows) {
             workflowOptionsFull = data.workflows;
@@ -81,7 +141,7 @@ const loadTemplateWorkflow = async (templateName) => {
         const workflow = workflowOptionsFull.find((w) => w.label === templateName);
         if (workflow && workflow.value) {
             const workflowResponse = await fetch(
-                `/api/lm/example-workflows/${encodeURIComponent(workflow.value)}`
+                lmUrl(`/api/lm/example-workflows/${encodeURIComponent(workflow.value)}`)
             );
             const workflowData = await workflowResponse.json();
             if (workflowData.success && workflowData.workflow) {
@@ -171,6 +231,97 @@ const getPromptTagAutocompletePreference = (() => {
         }
     };
 })();
+
+/**
+ * Persist a LoRA Manager setting through ComfyUI's setting API.
+ * Returns true when the setting was written successfully.
+ */
+const setLoraManagerSettingValue = async (settingId, value) => {
+    const settingManager = app?.extensionManager?.setting;
+    if (settingManager && typeof settingManager.set === "function") {
+        await settingManager.set(settingId, value);
+        return true;
+    }
+
+    const setting = app?.ui?.settings?.settingsById?.[settingId];
+    if (setting) {
+        app.ui.settings.setSettingValue(settingId, value);
+        return true;
+    }
+
+    return false;
+};
+
+// The Anima remap mode lives in ComfyUI's settings (it controls a node's
+// behavior), but the value the Python loader reads is stored in LoRA Manager's
+// settings API. Keep the two in sync: pull the backend value on startup, push
+// user changes back to the backend, and ignore the change event fired by the
+// initial sync.
+let animaLoraBlockRemapSynced = false;
+
+const ANIMA_LORA_BLOCK_REMAP_OPTIONS = [
+    ANIMA_LORA_BLOCK_REMAP_OPTION_WARN,
+    ANIMA_LORA_BLOCK_REMAP_OPTION_SKIP,
+    ANIMA_LORA_BLOCK_REMAP_OPTION_OFF,
+];
+
+// The setting used to be a boolean ("remap on/off"). `true` was the old
+// default, so it maps to the current default mode; `false` remains "off".
+const normalizeAnimaLoraBlockRemapValue = (value) => {
+    if (typeof value === "boolean") {
+        return value
+            ? ANIMA_LORA_BLOCK_REMAP_DEFAULT
+            : ANIMA_LORA_BLOCK_REMAP_OPTION_OFF;
+    }
+    if (typeof value === "string") {
+        const token = value.split("(")[0].trim().toLowerCase();
+        if (ANIMA_LORA_BLOCK_REMAP_OPTIONS.includes(token)) {
+            return token;
+        }
+        if (["true", "1", "on", "yes", "enabled"].includes(token)) {
+            return ANIMA_LORA_BLOCK_REMAP_DEFAULT;
+        }
+        if (["false", "0", "no", "disabled", "none"].includes(token)) {
+            return ANIMA_LORA_BLOCK_REMAP_OPTION_OFF;
+        }
+    }
+    return ANIMA_LORA_BLOCK_REMAP_DEFAULT;
+};
+
+const persistAnimaLoraBlockRemap = async (value) => {
+    try {
+        const response = await fetch(lmUrl("/api/lm/settings"), {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ anima_lora_block_remap: value }),
+        });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+    } catch (error) {
+        console.warn("LoRA Manager: failed to persist Anima LoRA block remap setting", error);
+    }
+};
+
+const syncAnimaLoraBlockRemapFromBackend = async () => {
+    try {
+        const response = await fetch(lmUrl("/api/lm/settings"));
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        const data = await response.json();
+        const value = normalizeAnimaLoraBlockRemapValue(
+            data?.settings?.anima_lora_block_remap
+        );
+        await setLoraManagerSettingValue(ANIMA_LORA_BLOCK_REMAP_SETTING_ID, value);
+    } catch (error) {
+        console.warn("LoRA Manager: failed to sync Anima LoRA block remap setting", error);
+    } finally {
+        animaLoraBlockRemapSynced = true;
+    }
+};
 
 const getAutocompleteAppendCommaPreference = (() => {
     let settingsUnavailableLogged = false;
@@ -389,6 +540,194 @@ const getLoraActiveFiltersAutocompletePreference = (() => {
     };
 })();
 
+// Listeners fired when the node label preference changes, so open graphs can
+// relabel their rows without waiting for a reload.
+const nodeLoraNameDisplayListeners = new Set();
+
+/**
+ * Register a callback fired when the node LoRA label preference changes.
+ * Returns an unsubscribe function.
+ */
+export function onNodeLoraNameDisplayChanged(callback) {
+    nodeLoraNameDisplayListeners.add(callback);
+    return () => {
+        nodeLoraNameDisplayListeners.delete(callback);
+    };
+}
+
+const notifyNodeLoraNameDisplayChanged = () => {
+    for (const listener of nodeLoraNameDisplayListeners) {
+        try {
+            listener();
+        } catch (error) {
+            console.warn("LoRA Manager: node LoRA label listener failed", error);
+        }
+    }
+};
+
+const getNodeLoraNameDisplayPreference = (() => {
+    let settingsUnavailableLogged = false;
+
+    return () => {
+        const settingManager = app?.extensionManager?.setting;
+        if (!settingManager || typeof settingManager.get !== "function") {
+            if (!settingsUnavailableLogged) {
+                console.warn("LoRA Manager: settings API unavailable, labelling node LoRA rows with file names.");
+                settingsUnavailableLogged = true;
+            }
+            return NODE_LORA_NAME_DISPLAY_DEFAULT;
+        }
+
+        try {
+            const value = settingManager.get(NODE_LORA_NAME_DISPLAY_SETTING_ID);
+            return value === NODE_LORA_NAME_DISPLAY_OPTION_MODEL_NAME ? "model_name" : NODE_LORA_NAME_DISPLAY_DEFAULT;
+        } catch (error) {
+            if (!settingsUnavailableLogged) {
+                console.warn("LoRA Manager: unable to read node LoRA label setting, labelling rows with file names.", error);
+                settingsUnavailableLogged = true;
+            }
+            return NODE_LORA_NAME_DISPLAY_DEFAULT;
+        }
+    };
+})();
+
+const nodeLoraThumbnailListeners = new Set();
+
+export function onNodeLoraThumbnailsChanged(callback) {
+    nodeLoraThumbnailListeners.add(callback);
+    return () => {
+        nodeLoraThumbnailListeners.delete(callback);
+    };
+}
+
+const notifyNodeLoraThumbnailsChanged = () => {
+    for (const listener of nodeLoraThumbnailListeners) {
+        try {
+            listener();
+        } catch (error) {
+            console.warn("LoRA Manager: node LoRA thumbnail listener failed", error);
+        }
+    }
+};
+
+const getNodeLoraThumbnailsPreference = (() => {
+    let settingsUnavailableLogged = false;
+
+    return () => {
+        const settingManager = app?.extensionManager?.setting;
+        if (!settingManager || typeof settingManager.get !== "function") {
+            if (!settingsUnavailableLogged) {
+                console.warn("LoRA Manager: settings API unavailable, using node LoRA thumbnails.");
+                settingsUnavailableLogged = true;
+            }
+            return NODE_LORA_THUMBNAILS_DEFAULT;
+        }
+
+        try {
+            const value = settingManager.get(NODE_LORA_THUMBNAILS_SETTING_ID);
+            return value === undefined ? NODE_LORA_THUMBNAILS_DEFAULT : value !== false;
+        } catch (error) {
+            if (!settingsUnavailableLogged) {
+                console.warn("LoRA Manager: unable to read node LoRA thumbnail setting, using thumbnails.", error);
+                settingsUnavailableLogged = true;
+            }
+            return NODE_LORA_THUMBNAILS_DEFAULT;
+        }
+    };
+})();
+
+// One listener for every row-control toggle: the widget re-renders once per
+// change, whichever control the user switched.
+const nodeLoraControlListeners = new Set();
+
+export function onNodeLoraControlsChanged(callback) {
+    nodeLoraControlListeners.add(callback);
+    return () => {
+        nodeLoraControlListeners.delete(callback);
+    };
+}
+
+const notifyNodeLoraControlsChanged = () => {
+    for (const listener of nodeLoraControlListeners) {
+        try {
+            listener();
+        } catch (error) {
+            console.warn("LoRA Manager: node LoRA control listener failed", error);
+        }
+    }
+};
+
+const readNodeLoraControlValue = (control) => {
+    const settingManager = app?.extensionManager?.setting;
+    if (!settingManager || typeof settingManager.get !== "function") {
+        return control.defaultValue;
+    }
+    try {
+        const value = settingManager.get(control.id);
+        return value === undefined ? control.defaultValue : value !== false;
+    } catch (error) {
+        return control.defaultValue;
+    }
+};
+
+/**
+ * Which row controls the node widget should render. Read at render time, so a
+ * change in the widget menu or the settings dialog applies to every open node
+ * through the matching listener.
+ */
+export function getNodeLoraControlVisibility() {
+    const visibility = {};
+    for (const [key, control] of Object.entries(NODE_LORA_CONTROLS)) {
+        visibility[key] = readNodeLoraControlValue(control);
+    }
+    return visibility;
+}
+
+export function getNodeLoraControlSettingId(key) {
+    return NODE_LORA_CONTROLS[key]?.id ?? "";
+}
+
+// Settings-dialog entries for the row controls the widget menu toggles. The
+// dialog is the fallback for changes made in the menu, and the only place to
+// change them without opening a node.
+const NODE_LORA_CONTROL_ENTRIES = [
+    [
+        "strengthSteppers",
+        "Show row strength steppers",
+        "Show the < and > buttons on every LoRA row. The value field, the keyboard and row dragging still adjust strength when they are hidden.",
+    ],
+    [
+        "curveButton",
+        "Show row strength curve button",
+        "Show the curve button on LoRA Loader and Stacker rows. A row's right-click menu can still toggle its curve when the button is hidden.",
+    ],
+    [
+        "clipExpand",
+        "Show row CLIP expand button",
+        "Show the button that reveals the CLIP strength controls on a row. While it is hidden every row renders collapsed; the stored CLIP strengths stay in the node and the expanded rows come back when the button is shown again.",
+    ],
+    [
+        "reorderHandle",
+        "Show row reorder handle",
+        "Show the drag handle that reorders rows. Ctrl/Cmd+Arrow, Ctrl/Cmd+Home/End and the row's right-click menu still move a row when it is hidden.",
+    ],
+    [
+        "removeButton",
+        "Show row remove button",
+        "Show a remove button at the end of every row. Off by default: right-click a row and choose Remove from List, or press Delete, to remove it instead.",
+    ],
+].map(([key, name, tooltip]) => ({
+    id: NODE_LORA_CONTROLS[key].id,
+    name,
+    type: "boolean",
+    defaultValue: NODE_LORA_CONTROLS[key].defaultValue,
+    tooltip,
+    category: ["LoRA Manager", "LoRA Widget", "Row Controls"],
+    onChange: () => {
+        notifyNodeLoraControlsChanged();
+    },
+}));
+
 // ============================================================================
 // Register Extension with All Settings
 // ============================================================================
@@ -396,6 +735,16 @@ const getLoraActiveFiltersAutocompletePreference = (() => {
 app.registerExtension({
     name: "LoraManager.Settings",
     settings: [
+        {
+            id: LM_THEME_ACCENT_SETTING_ID,
+            name: "Widget accent color",
+            // Custom renderer: preset swatches plus a free colour picker.
+            type: renderLmAccentSetting,
+            defaultValue: LM_THEME_ACCENT_DEFAULT,
+            tooltip: "Highlight color for LoRA Manager nodes, their popovers and the LoRA quick panel (selection, focus ring, badges, accent labels). Surfaces and text always follow the ComfyUI palette, so only the accent is adjustable here; a mid-tone color reads best both as a fill and as a background tint. This does not affect the LoRA Manager browser page.",
+            category: ["LoRA Manager", "Appearance", "Widget accent color"],
+            onChange: (value) => applyLmAccent(value),
+        },
         {
             id: TRIGGER_WORD_WHEEL_SENSITIVITY_ID,
             name: "Trigger Word Wheel Sensitivity",
@@ -422,7 +771,7 @@ app.registerExtension({
             name: "Enable Tag Autocomplete in Prompt Nodes",
             type: "boolean",
             defaultValue: PROMPT_TAG_AUTOCOMPLETE_DEFAULT,
-            tooltip: "When enabled, typing will trigger tag autocomplete suggestions. Commands (e.g., /character, /artist) always work regardless of this setting.",
+            tooltip: "When enabled, typing in a Prompt (LoraManager) node triggers tag autocomplete suggestions. You can also toggle it by typing /autocomplete or /noautocomplete in the node, or from the node's right-click menu. Slash commands (e.g., /character, /artist) always work regardless of this setting.",
             category: ["LoRA Manager", "Autocomplete", "Prompt"],
         },
         {
@@ -430,7 +779,7 @@ app.registerExtension({
             name: "Search LoRA autocomplete within active filters",
             type: "boolean",
             defaultValue: LORA_ACTIVE_FILTERS_AUTOCOMPLETE_DEFAULT,
-            tooltip: "When enabled, LoRA autocomplete suggestions respect the active filters (folder/base model/tags) set in the LoRA Manager page. Commands /af and /noaf toggle this mode.",
+            tooltip: "When enabled, LoRA autocomplete suggestions respect the active filters (folder/base model/tags) set in the LoRA Manager page. You can also toggle it by typing /activefilters or /noactivefilters in the LoRA field, or from the node's right-click menu.",
             category: ["LoRA Manager", "Autocomplete", "LoRA Active Filters"],
         },
         {
@@ -479,6 +828,21 @@ app.registerExtension({
             category: ["LoRA Manager", "Statistics", "Usage Tracking"],
         },
         {
+            id: ANIMA_LORA_BLOCK_REMAP_SETTING_ID,
+            name: "Legacy Anima LoRA block remap",
+            type: "combo",
+            options: ANIMA_LORA_BLOCK_REMAP_OPTIONS,
+            defaultValue: ANIMA_LORA_BLOCK_REMAP_DEFAULT,
+            tooltip: "How to handle an Anima LoRA trained for a different model version. 'warn' (default) remaps it when possible and otherwise loads it unchanged with a warning; 'skip' remaps it when possible and leaves it out of the run (with a warning) when it cannot match; 'off' loads every LoRA unchanged, like ComfyUI does.",
+            category: ["LoRA Manager", "LoRA Loader", "Anima Block Remap"],
+            onChange: async (value) => {
+                if (!animaLoraBlockRemapSynced) {
+                    return;
+                }
+                await persistAnimaLoraBlockRemap(value);
+            },
+        },
+        {
             id: NEW_TAB_TEMPLATE_ID,
             name: "New Tab Template Workflow",
             type: "combo",
@@ -500,9 +864,37 @@ app.registerExtension({
             tooltip: "Step size for adjusting LoRA strength via arrow buttons or keyboard (default: 0.05)",
             category: ["LoRA Manager", "LoRA Widget", "Strength Step"],
         },
+        {
+            id: NODE_LORA_NAME_DISPLAY_SETTING_ID,
+            name: "Node LoRA label",
+            type: "combo",
+            options: [
+                NODE_LORA_NAME_DISPLAY_OPTION_FILE_NAME,
+                NODE_LORA_NAME_DISPLAY_OPTION_MODEL_NAME,
+            ],
+            defaultValue: NODE_LORA_NAME_DISPLAY_OPTION_FILE_NAME,
+            tooltip: "Label LoRA rows on the LoRA Loader, Stacker, Create Hook LoRA, Pool, Randomizer and WanVideo Lora Select nodes with the on-disk file name or with the library model name. Model names shared by several files gain a distinguishing prefix.",
+            category: ["LoRA Manager", "LoRA Widget", "Node LoRA Label"],
+            onChange: () => {
+                notifyNodeLoraNameDisplayChanged();
+            },
+        },
+        {
+            id: NODE_LORA_THUMBNAILS_SETTING_ID,
+            name: "Show LoRA thumbnails on nodes",
+            type: "boolean",
+            defaultValue: NODE_LORA_THUMBNAILS_DEFAULT,
+            tooltip: "Show a small preview beside each loaded LoRA name on the LoRA Loader, Stacker, Create Hook LoRA, Randomizer and WanVideo Lora Select nodes. Hover the thumbnail or name for the full preview.",
+            category: ["LoRA Manager", "LoRA Widget", "Node LoRA Thumbnails"],
+            onChange: () => {
+                notifyNodeLoraThumbnailsChanged();
+            },
+        },
+        ...NODE_LORA_CONTROL_ENTRIES,
     ],
     async setup() {
         await loadWorkflowOptions();
+        await syncAnimaLoraBlockRemapFromBackend();
 
         const originalNewBlankWorkflow = async () => {
             const blankGraph = {
@@ -567,6 +959,56 @@ app.registerExtension({
             }
         };
 
+        window.addEventListener("message", (event) => {
+            if (event.origin !== window.location.origin || event.data?.type !== OPEN_COMFYUI_SETTINGS_MESSAGE) {
+                return;
+            }
+            void openComfyUISettingsDialog();
+        });
+
+        const tabId = window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+        let lastActive = Date.now();
+        window.addEventListener("focus", () => {
+            lastActive = Date.now();
+        });
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") {
+                lastActive = Date.now();
+            }
+        });
+
+        if (typeof window.BroadcastChannel === "function") {
+            try {
+                const channel = new window.BroadcastChannel(COMFYUI_SETTINGS_CHANNEL);
+                channel.addEventListener("message", (event) => {
+                    const data = event.data;
+                    if (data?.type === DISCOVER_COMFYUI_SETTINGS_MESSAGE) {
+                        channel.postMessage({
+                            type: COMFYUI_SETTINGS_AVAILABLE_MESSAGE,
+                            requestId: data.requestId,
+                            tabId,
+                            lastActive,
+                        });
+                    } else if (data?.type === OPEN_COMFYUI_SETTINGS_MESSAGE && data.targetTabId === tabId) {
+                        try {
+                            window.focus();
+                        } catch (_) {
+                        }
+                        void openComfyUISettingsDialog();
+                    }
+                });
+            } catch (error) {
+                console.warn("LoRA Manager: Existing-tab settings navigation is unavailable.", error);
+            }
+        }
+
+        const currentUrl = new URL(window.location.href);
+        if (currentUrl.searchParams.get(OPEN_COMFYUI_SETTINGS_QUERY) === "1") {
+            currentUrl.searchParams.delete(OPEN_COMFYUI_SETTINGS_QUERY);
+            window.history.replaceState(window.history.state, "", `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`);
+            void openComfyUISettingsDialog();
+        }
+
         patchCommand();
     },
 });
@@ -576,6 +1018,14 @@ app.registerExtension({
 // ============================================================================
 
 export {
+    OPEN_COMFYUI_SETTINGS_MESSAGE,
+    OPEN_COMFYUI_SETTINGS_QUERY,
+    COMFYUI_SETTINGS_CHANNEL,
+    NODE_LORA_THUMBNAILS_SETTING_ID,
+    DISCOVER_COMFYUI_SETTINGS_MESSAGE,
+    COMFYUI_SETTINGS_AVAILABLE_MESSAGE,
+    PROMPT_TAG_AUTOCOMPLETE_SETTING_ID,
+    LORA_ACTIVE_FILTERS_AUTOCOMPLETE_SETTING_ID,
     getWheelSensitivity,
     getAutoPathCorrectionPreference,
     getAutocompleteAppendCommaPreference,
@@ -587,4 +1037,7 @@ export {
     getNewTabTemplatePreference,
     getStrengthStepPreference,
     getLoraActiveFiltersAutocompletePreference,
+    getNodeLoraNameDisplayPreference,
+    getNodeLoraThumbnailsPreference,
+    setLoraManagerSettingValue,
 };

@@ -18,7 +18,9 @@
 @import 'components/modal/example-access-modal.css';
 @import 'components/modal/support-modal.css';
 @import 'components/modal/download-modal.css';
+@import 'components/modal/directory-picker-modal.css';
 @import 'components/toast.css';
+@import 'components/tooltip.css';
 @import 'components/loading.css';
 @import 'components/menu.css';
 @import 'components/lora-modal/lora-modal.css';
@@ -34,6 +36,7 @@
 @import 'components/shared.css';
 @import 'components/filter-indicator.css';
 @import 'components/initialization.css';
+@import 'components/first_run.css';
 @import 'components/progress-panel.css';
 @import 'components/duplicates.css'; /* Add duplicates component */
 
@@ -42,6 +45,8 @@
 @import 'components/media-viewer.css';
 @import 'components/metadata-refresh-result.css';
 @import 'components/download-batch-summary.css';
+@import 'components/sidecar-migration-summary.css';
+@import 'components/auto-organize-preview.css';
 @import 'components/node-loras.css';
 
 .initialization-notice {

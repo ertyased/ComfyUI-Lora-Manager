@@ -2,7 +2,6 @@ import asyncio
 import copy
 import json
 import os
-import posixpath
 import shutil
 import tempfile
 import logging
@@ -19,25 +18,38 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Set,
     Tuple,
 )
 
 from platformdirs import user_config_dir
 
 from ..utils.constants import (
+    DEFAULT_DOWNLOAD_PATH_TEMPLATES,
+    DEFAULT_ENABLED_OTHER_SUB_TYPES,
     DEFAULT_HASH_CHUNK_SIZE_MB,
     DEFAULT_PRIORITY_TAG_CONFIG,
+    DOWNLOAD_ROOT_RULE_FOLDER_KEYS,
+    OTHER_SUB_TYPE_FOLDER_KEYS,
     SUPPORTED_DOWNLOAD_SKIP_BASE_MODELS,
+    VALID_OTHER_SUB_TYPES,
+    normalize_other_sub_types,
 )
 from ..utils.preview_selection import VALID_MATURE_BLUR_LEVELS
+from ..utils.root_paths import normalize_root_identity
 from ..utils.settings_paths import (
     APP_NAME,
+    _portable_env_override,
     ensure_settings_file,
     get_legacy_settings_path,
+    get_settings_dir_override,
+    is_settings_dir_pinned,
 )
 from ..utils.tag_priorities import (
     PriorityTagEntry,
     collect_canonical_tags,
+    is_civitai_meta_tag,
+    is_usable_path_tag,
     parse_priority_tag_string,
     resolve_priority_tag,
 )
@@ -45,10 +57,33 @@ from ..utils.tag_priorities import (
 logger = logging.getLogger(__name__)
 
 
+def _get_supported_base_models() -> Set[str]:
+    """Return the best-known base-model vocabulary for settings validation.
+
+    Prefers the merged CivitAI vocabulary (hardcoded list plus the last
+    fetched remote snapshot) so newly released base models are accepted;
+    falls back to the hardcoded constant when the service is unavailable.
+    """
+    try:
+        from .civitai_base_model_service import get_known_base_models
+
+        known = get_known_base_models()
+        if known:
+            return known
+    except Exception:
+        logger.debug(
+            "Falling back to hardcoded base model list for settings validation",
+            exc_info=True,
+        )
+    return set(SUPPORTED_DOWNLOAD_SKIP_BASE_MODELS)
+
+
 CORE_USER_SETTING_KEYS: Tuple[str, ...] = (
     "civitai_api_key",
     "folder_paths",
 )
+
+RUNTIME_ONLY_SETTING_KEYS = frozenset({"libraries", "active_library"})
 
 # Threshold for aggressive cleanup: if file contains this many default keys, clean it up
 DEFAULT_KEYS_CLEANUP_THRESHOLD = 10
@@ -56,6 +91,7 @@ DEFAULT_KEYS_CLEANUP_THRESHOLD = 10
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "civitai_api_key": "",
+    "huggingface_api_key": "",
     "civitai_host": "civitai.com",
     "download_backend": "python",
     "aria2c_path": "",
@@ -64,10 +100,23 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "language": "en",
     "show_only_sfw": False,
     "onboarding_completed": False,
+    # First-run gate: until the user confirms the welcome page, the initial
+    # library scan is deferred (see py/services/first_run_manager.py).
+    "initial_scan_completed": False,
+    # Set when the first scan starts from the welcome page; the frontend
+    # consumes it to show the one-shot "fetch metadata for your library"
+    # banner once the scan finishes, then clears it.
+    "bulk_fetch_prompt_pending": False,
     "dismissed_banners": [],
     "enable_metadata_archive_db": False,
     "enable_civarchive_api": True,
+    # OpenModelDB supplies read-only metadata for upscaler models (the "other"
+    # page's upscaler sub_type) via hash matching against its bulk catalogue.
+    "enable_openmodeldb_api": True,
     "metadata_provider_order": "civitai_archive_sqlite",
+    "rate_limit_gate_enabled": True,
+    "rate_limit_max_wait_seconds": 300,
+    "rate_limit_min_interval_seconds": 0.75,
     "proxy_enabled": False,
     "proxy_host": "",
     "proxy_port": "",
@@ -78,9 +127,23 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "default_checkpoint_root": "",
     "default_unet_root": "",
     "default_embedding_root": "",
+    "default_other_roots": {},
+    # Other Models management is opt-in: nothing is scanned, shown or offered
+    # for download until the user turns the feature on.
+    "enable_other_models": False,
+    "enabled_other_sub_types": list(DEFAULT_ENABLED_OTHER_SUB_TYPES),
+    # Workflow management is likewise opt-in (ComfyUI workflow JSON library).
+    # The library lives in a single configured folder, like recipes_path.
+    "enable_workflows": False,
+    "workflow_path": "",
+    "enable_wildcards": False,
+    "wildcard_path": "",
     "recipes_path": "",
+    "sidecar_storage_mode": "alongside",
+    "sidecar_storage_path": "",
     "base_model_path_mappings": {},
     "download_path_templates": {},
+    "download_filename_templates": {},
     "folder_paths": {},
     "extra_folder_paths": {},
     "example_images_path": "",
@@ -88,29 +151,76 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "example_images_local_root": "",
     "example_images_open_uri_template": "",
     "optimize_example_images": True,
+    # Example-media downloads are one CDN request per image/video. Serial
+    # requests spend most of their wall time waiting on round-trips, so a
+    # small bounded pool plus a shared 429 cooldown is the throughput lever.
+    # Widths follow the Civitai image-cacher's common-size ladder; videos are
+    # capped lower because a video rendition is orders of magnitude larger.
+    "example_images_download_concurrency": 6,
+    # AIMD may probe one slot at a time above the base limit when the CDN
+    # keeps accepting requests; a 429 halves back below the base.
+    "example_images_download_max_concurrency": 8,
+    # Number of models whose preparation/collection may overlap. Media
+    # requests are still bounded by the shared download limiter above; this
+    # only prevents the slots from draining at every model boundary.
+    "example_images_model_concurrency": 2,
+    "example_images_max_width": 800,
+    "example_images_video_max_width": 450,
+    "example_images_rate_limit_cooldown": 30,
     "auto_download_example_images": False,
     "blur_mature_content": True,
     "mature_blur_level": "R",
     "autoplay_on_hover": False,
+    "card_preview_cycle": True,
+    "card_preview_cycle_interval": 2,
     "display_density": "default",
     "recipes_layout": "grid",
     "card_info_display": "always",
+    "showcase_layout": "gallery",
     "include_trigger_words": False,
     "compact_mode": False,
     "priority_tags": DEFAULT_PRIORITY_TAG_CONFIG.copy(),
+    # When enabled, a model with usable tags but no priority-tag match is filed
+    # under a single configured name instead of a folder built from its first
+    # tag. Off by default: the first-tag fallback is documented behaviour and
+    # existing layouts must not move under users.
+    "unsorted_fallback_enabled": False,
+    "unsorted_fallback_folder": "unsorted",
     "model_name_display": "model_name",
     "lora_syntax_format": "legacy",
+    # How to handle Anima LoRAs trained for a different block layout:
+    # "warn" (default) loads them unchanged with a warning, "skip" leaves
+    # them out of the run with a warning, "off" skips the adapter entirely.
+    "anima_lora_block_remap": "warn",
     "model_card_footer_action": "replace_preview",
     "show_version_on_card": True,
+    "show_quantization_on_card": True,
     "version_grouping": "same_base",
+    # Buzz price tracking for paid/early-access versions. Opt-in because reading a
+    # price costs one extra (public) model-page request per gated model.
+    # Plumbing switch: reading a price costs one extra request per paid model, so
+    # it stays opt-in. Prices decorate the version list; nothing alerts on a number.
+    "price_tracking_enabled": False,
+    "price_check_ttl_hours": 24,
     "auto_organize_exclusions": [],
     "metadata_refresh_skip_paths": [],
+    # Send-to-Workflow target filtering: candidate nodes whose comfy class or
+    # title matches these lists are hidden from the target selector. Nodes
+    # explicitly marked via right-click ("Mark as") are exempt.
+    "send_to_workflow_exclusions": {"node_classes": [], "title_patterns": []},
     "skip_previously_downloaded_model_versions": False,
     "download_skip_base_models": [],
+    # Ordered per-type rules routing downloads to a non-default root by base
+    # model; the first matching rule wins, unmatched downloads use default_*_root.
+    "download_root_rules": {key: [] for key in DOWNLOAD_ROOT_RULE_FOLDER_KEYS},
+    # Routing target for checkpoint downloads whose baseModel is neither a
+    # known diffusion model nor a known full checkpoint (CHECKPOINT_BASE_MODELS).
+    "unknown_base_model_routing": "diffusion_model",
     "backup_auto_enabled": True,
     "backup_retention_count": 5,
     "use_new_license_icons": True,
     "group_by_model": False,
+    "sticky_controls": False,
     # AI / LLM provider configuration (BYOK)
     "llm_provider": "openai",  # "openai" | "ollama" | "custom"
     "llm_api_key": "",
@@ -118,14 +228,31 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "llm_model": "",  # e.g. "gpt-4o-mini"
 }
 
+ANIMA_LORA_REMAP_MODES = ("warn", "skip", "off")
+ANIMA_LORA_REMAP_DEFAULT_MODE = "warn"
 
-def _normalize_root_identity(path: str) -> str:
-    """Normalize a root path for equality checks across slash styles."""
 
-    normalized = posixpath.normpath(path.strip().replace("\\", "/"))
-    if len(normalized) >= 2 and normalized[1] == ":":
-        return normalized.lower()
-    return normalized
+def normalize_anima_lora_remap_mode(value: Any) -> str:
+    """Return the remap mode for a stored setting value.
+
+    ``True``/``False`` and the old truthy/falsy strings come from the boolean
+    switch this setting used to be. ``True`` (the old default) meant "adapter
+    enabled", which corresponds to the current default mode; ``False`` meant
+    "disabled" and still maps to ``off``. Unknown values fall back to the
+    default as well.
+    """
+
+    if isinstance(value, bool):
+        return ANIMA_LORA_REMAP_DEFAULT_MODE if value else "off"
+    if isinstance(value, str):
+        token = value.split("(", 1)[0].strip().lower()
+        if token in ANIMA_LORA_REMAP_MODES:
+            return token
+        if token in ("true", "1", "on", "yes", "enabled"):
+            return ANIMA_LORA_REMAP_DEFAULT_MODE
+        if token in ("false", "0", "no", "disabled", "none"):
+            return "off"
+    return ANIMA_LORA_REMAP_DEFAULT_MODE
 
 
 class SettingsManager:
@@ -149,17 +276,32 @@ class SettingsManager:
         self._TEMPLATE_PLACEHOLDER_API_KEY = "your_civitai_api_key_here"
         self.settings = self._load_settings()
         self._migrate_setting_keys()
+        self._migrate_anima_lora_block_remap()
         self._ensure_default_settings()
-        self._migrate_to_library_registry()
+        self._migrate_legacy_libraries()
+        self._migrate_legacy_workflow_paths()
         self._migrate_download_path_template()
         self._auto_set_default_roots()
         self._check_environment_variables()
         self._collect_configuration_warnings()
 
-        if os.environ.get("LORA_MANAGER_PORTABLE", "0") == "1":
+        portable_override = _portable_env_override()
+        if portable_override is True and not is_settings_dir_pinned():
             if not self.settings.get("use_portable_settings"):
                 self.settings["use_portable_settings"] = True
                 self._save_settings()
+        elif portable_override is False and self.settings.get(
+            "use_portable_settings"
+        ):
+            # Explicit opt-out from a persisted portable mode: clear the flag so
+            # later runs go back to the shared settings directory instead of
+            # requiring a manual edit of settings.json.
+            logger.info(
+                "Clearing the persisted portable-mode flag because %s=0",
+                "LORA_MANAGER_PORTABLE",
+            )
+            self.settings["use_portable_settings"] = False
+            self._save_settings()
 
         if self._needs_initial_save:
             self._save_settings()
@@ -278,6 +420,29 @@ class SettingsManager:
 
         return payload == template
 
+    def get_template_folder_path_placeholders(self) -> Set[str]:
+        """Placeholder folder_paths values shipped in settings.json.example.
+
+        A fresh standalone install is seeded from the template, so its
+        documentation-only placeholder paths end up in the live settings
+        file. The Model Paths settings UI hides them; the first real save
+        overwrites them via ``set("folder_paths")``.
+        """
+
+        template = self._read_template_payload()
+        if not template:
+            return set()
+
+        folder_paths = template.get("folder_paths")
+        if not isinstance(folder_paths, Mapping):
+            return set()
+
+        placeholders: Set[str] = set()
+        for value in folder_paths.values():
+            paths = value if isinstance(value, list) else [value]
+            placeholders.update(p for p in paths if isinstance(p, str) and p)
+        return placeholders
+
     def _merge_template_with_defaults(
         self, defaults: Dict[str, Any], template: Mapping[str, Any]
     ) -> Dict[str, Any]:
@@ -292,18 +457,6 @@ class SettingsManager:
 
         merged.setdefault("language", "en")
         merged.setdefault("folder_paths", {})
-        library_name = merged.get("active_library") or "default"
-        merged["libraries"] = {
-            library_name: self._build_library_payload(
-                folder_paths=merged.get("folder_paths", {}),
-                default_lora_root=merged.get("default_lora_root"),
-                default_checkpoint_root=merged.get("default_checkpoint_root"),
-                default_unet_root=merged.get("default_unet_root"),
-                default_embedding_root=merged.get("default_embedding_root"),
-                recipes_path=merged.get("recipes_path"),
-            )
-        }
-        merged["active_library"] = library_name
         return merged
 
     def _ensure_default_settings(self) -> None:
@@ -362,6 +515,19 @@ class SettingsManager:
             self.settings["download_skip_base_models"] = []
             inserted_defaults = True
 
+        if "download_root_rules" in self.settings:
+            normalized_root_rules = self.normalize_download_root_rules(
+                self.settings.get("download_root_rules")
+            )
+            if normalized_root_rules != self.settings.get("download_root_rules"):
+                self.settings["download_root_rules"] = normalized_root_rules
+                updated_existing = True
+        else:
+            self.settings["download_root_rules"] = {
+                key: [] for key in DOWNLOAD_ROOT_RULE_FOLDER_KEYS
+            }
+            inserted_defaults = True
+
         if "skip_previously_downloaded_model_versions" not in self.settings:
             self.settings["skip_previously_downloaded_model_versions"] = False
             inserted_defaults = True
@@ -391,8 +557,8 @@ class SettingsManager:
             self._save_settings()
         # Note: inserted_defaults no longer triggers save - defaults stay in memory only
 
-    def _migrate_to_library_registry(self) -> None:
-        """Ensure settings include the multi-library registry structure."""
+    def _migrate_legacy_libraries(self) -> None:
+        """Move the legacy library registry into the flat settings schema."""
         libraries = self.settings.get("libraries")
         active_name = self.settings.get("active_library")
         initial_bootstrap = self._bootstrap_reason == "missing"
@@ -403,139 +569,212 @@ class SettingsManager:
             normalized_top_level_paths = self._normalize_folder_paths(
                 raw_top_level_paths
             )
-            if normalized_top_level_paths != raw_top_level_paths:
-                self.settings["folder_paths"] = copy.deepcopy(
-                    normalized_top_level_paths
-                )
-
-        top_level_has_paths = self._has_configured_paths(normalized_top_level_paths)
-
-        needs_library_bootstrap = not isinstance(libraries, dict) or not libraries
-
-        if (
-            not needs_library_bootstrap
-            and top_level_has_paths
-            and isinstance(libraries, Mapping)
-            and len(libraries) == 1
-        ):
-            only_library_payload = next(iter(libraries.values()))
-            if isinstance(only_library_payload, Mapping):
-                folder_payload = only_library_payload.get("folder_paths")
-                if not self._has_configured_paths(folder_payload):
-                    needs_library_bootstrap = True
-
-        if needs_library_bootstrap:
-            library_name = active_name or "default"
-            library_payload = self._build_library_payload(
-                folder_paths=normalized_top_level_paths,
-                default_lora_root=self.settings.get("default_lora_root", ""),
-                default_checkpoint_root=self.settings.get(
-                    "default_checkpoint_root", ""
-                ),
-                default_unet_root=self.settings.get("default_unet_root", ""),
-                default_embedding_root=self.settings.get("default_embedding_root", ""),
-                recipes_path=self.settings.get("recipes_path", ""),
-            )
-            libraries = {library_name: library_payload}
-            self.settings["libraries"] = libraries
-            self.settings["active_library"] = library_name
-            self._sync_active_library_to_root(save=False)
-            if not initial_bootstrap and not self._preserve_disk_template:
-                self._save_settings()
-            return
-
-        seed_library_name: Optional[str] = None
-        if top_level_has_paths and isinstance(libraries, dict):
-            target_name: Optional[str] = None
-            if active_name and active_name in libraries:
-                target_name = active_name
-            elif len(libraries) == 1:
-                target_name = next(iter(libraries.keys()))
-
-            if target_name:
-                candidate_payload = libraries.get(target_name)
-                if isinstance(
-                    candidate_payload, Mapping
-                ) and not self._has_configured_paths(
-                    candidate_payload.get("folder_paths")
-                ):
-                    seed_library_name = target_name
+            self.settings["folder_paths"] = copy.deepcopy(normalized_top_level_paths)
 
         if not isinstance(libraries, dict) or not libraries:
+            self.settings.pop("libraries", None)
+            self.settings.pop("active_library", None)
             return
 
+        top_level_has_paths = self._has_configured_paths(normalized_top_level_paths)
+        if not active_name or active_name not in libraries:
+            active_name = next(iter(libraries.keys()))
+
         sanitized_libraries: Dict[str, Dict[str, Any]] = {}
-        changed = False
         for name, data in libraries.items():
             if not isinstance(data, dict):
                 data = {}
-                changed = True
 
             candidate_folder_paths = data.get("folder_paths")
             if (
-                seed_library_name == name
-                and not self._has_configured_paths(candidate_folder_paths)
+                name == active_name
                 and top_level_has_paths
+                and not self._has_configured_paths(candidate_folder_paths)
             ):
                 candidate_folder_paths = normalized_top_level_paths
 
-            payload = self._build_library_payload(
+            sanitized_libraries[name] = self._build_library_payload(
                 folder_paths=candidate_folder_paths,
                 default_lora_root=data.get("default_lora_root"),
                 default_checkpoint_root=data.get("default_checkpoint_root"),
                 default_unet_root=data.get("default_unet_root"),
                 default_embedding_root=data.get("default_embedding_root"),
+                default_other_roots=data.get("default_other_roots"),
+                workflow_path=data.get("workflow_path"),
+                wildcard_path=data.get("wildcard_path"),
                 recipes_path=data.get("recipes_path"),
                 metadata=data.get("metadata"),
                 base=data,
             )
-            sanitized_libraries[name] = payload
-            if payload is not data:
-                changed = True
 
-        if changed:
-            self.settings["libraries"] = sanitized_libraries
+        if len(sanitized_libraries) > 1:
+            self._consolidate_libraries(active_name, sanitized_libraries)
+        else:
+            self._restore_legacy_library_settings(
+                sanitized_libraries[active_name], active_name
+            )
 
-        if not active_name or active_name not in sanitized_libraries:
-            changed = True
-            if sanitized_libraries:
-                self.settings["active_library"] = next(iter(sanitized_libraries.keys()))
-            else:
-                self.settings["active_library"] = "default"
-
-        self._sync_active_library_to_root(save=changed and not initial_bootstrap)
-        if changed and initial_bootstrap:
+        self.settings.pop("libraries", None)
+        self.settings.pop("active_library", None)
+        if initial_bootstrap:
             self._needs_initial_save = True
+        elif not self._preserve_disk_template:
+            self._save_settings()
 
-    def _sync_active_library_to_root(self, *, save: bool = False) -> None:
-        """Update top-level folder path settings to mirror the active library."""
-        libraries = self.settings.get("libraries", {})
-        active_name = self.settings.get("active_library")
-        if not libraries:
+    def _consolidate_libraries(
+        self, active_name: str, libraries: Mapping[str, Dict[str, Any]]
+    ) -> None:
+        """Merge legacy library paths into the active single-library settings."""
+        ordered_names = [active_name]
+        ordered_names.extend(name for name in libraries if name != active_name)
+        merged = copy.deepcopy(libraries[active_name])
+
+        for mapping_key in ("folder_paths", "extra_folder_paths"):
+            combined: Dict[str, List[str]] = {}
+            seen: Dict[str, Set[str]] = {}
+            for name in ordered_names:
+                paths = self._normalize_folder_paths(
+                    libraries[name].get(mapping_key, {})
+                )
+                for key, values in paths.items():
+                    target = combined.setdefault(key, [])
+                    key_seen = seen.setdefault(key, set())
+                    for value in values:
+                        identity = os.path.normcase(os.path.normpath(value))
+                        if identity in key_seen:
+                            continue
+                        key_seen.add(identity)
+                        target.append(value)
+            merged[mapping_key] = combined
+
+        merged["updated_at"] = self._current_timestamp()
+        self._restore_legacy_library_settings(merged, active_name)
+
+        names = ", ".join(sorted(str(name) for name in libraries))
+        logger.info(
+            "Consolidated %d legacy libraries into '%s': %s",
+            len(libraries),
+            active_name,
+            names,
+        )
+        self._add_startup_message(
+            code="multi-library-consolidated",
+            title="Libraries consolidated",
+            message=(
+                f"Multi-library support has been removed. Folder paths from "
+                f"{len(libraries)} libraries ({names}) were merged into "
+                f"'{active_name}'. Its default download, workflow, and recipe "
+                "folders were kept."
+            ),
+            severity="info",
+            actions=self._default_settings_actions(),
+            dismissible=True,
+        )
+
+    def _migrate_legacy_workflow_paths(self) -> None:
+        """Move the pre-release ``folder_paths.workflows`` lists to workflow_path.
+
+        Workflow management briefly stored workflow folders as a
+        ``folder_paths`` list (plus a never-exposed
+        ``extra_folder_paths.workflows``). The setting is now a single
+        ``workflow_path`` string; migrate it without dropping the configured folder.
+        """
+        changed = False
+
+        def migrate_container(container: Any) -> Optional[str]:
+            nonlocal changed
+            if not isinstance(container, dict):
+                return None
+
+            candidates: List[str] = []
+            for key in ("folder_paths", "extra_folder_paths"):
+                mapping = container.get(key)
+                if not isinstance(mapping, Mapping):
+                    continue
+                raw = mapping.get("workflows")
+                if isinstance(raw, (list, tuple)):
+                    candidates.extend(
+                        path
+                        for path in raw
+                        if isinstance(path, str) and path.strip()
+                    )
+                if "workflows" in mapping:
+                    cleaned = dict(mapping)
+                    cleaned.pop("workflows", None)
+                    container[key] = cleaned
+                    changed = True
+
+            current = self._normalize_workflow_path(
+                container.get("workflow_path", "")
+            )
+            if candidates and not current:
+                # Prefer a folder that still exists; otherwise keep the first
+                # configured one so an offline drive is not forgotten.
+                preferred = next(
+                    (path for path in candidates if os.path.isdir(path)),
+                    candidates[0],
+                )
+                current = self._normalize_workflow_path(preferred)
+                container["workflow_path"] = current
+                changed = True
+                if len(candidates) > 1:
+                    ignored = [path for path in candidates if path != preferred]
+                    logger.warning(
+                        "Workflow management uses a single library folder; "
+                        "migrated '%s' and ignored: %s",
+                        current,
+                        ", ".join(ignored),
+                    )
+            return current or None
+
+        resolved = migrate_container(self.settings) or ""
+        if changed:
+            logger.info(
+                "Migrated legacy workflow folder configuration to workflow_path: %s",
+                resolved or "(none)",
+            )
+            self._save_settings()
+
+    def _migrate_legacy_cache_namespace(self, library_name: str) -> None:
+        original = self._original_disk_payload or {}
+        if not any(key in original for key in RUNTIME_ONLY_SETTING_KEYS):
             return
 
-        if active_name not in libraries:
-            active_name = next(iter(libraries.keys()))
-            self.settings["active_library"] = active_name
+        from ..utils.cache_paths import CacheType, migrate_library_cache_to_default
 
-        active_library = libraries.get(active_name, {})
-        folder_paths = copy.deepcopy(active_library.get("folder_paths", {}))
-        self.settings["folder_paths"] = folder_paths
+        for cache_type in (
+            CacheType.MODEL,
+            CacheType.MODEL_UPDATE,
+            CacheType.RECIPE,
+        ):
+            migrate_library_cache_to_default(cache_type, library_name)
+
+    def _restore_legacy_library_settings(
+        self, library: Mapping[str, Any], library_name: str
+    ) -> None:
+        self._migrate_legacy_cache_namespace(library_name)
+        self.settings["folder_paths"] = copy.deepcopy(library.get("folder_paths", {}))
         self.settings["extra_folder_paths"] = copy.deepcopy(
-            active_library.get("extra_folder_paths", {})
+            library.get("extra_folder_paths", {})
         )
-        self.settings["default_lora_root"] = active_library.get("default_lora_root", "")
-        self.settings["default_checkpoint_root"] = active_library.get(
+        self.settings["default_lora_root"] = library.get("default_lora_root", "")
+        self.settings["default_checkpoint_root"] = library.get(
             "default_checkpoint_root", ""
         )
-        self.settings["default_unet_root"] = active_library.get("default_unet_root", "")
-        self.settings["default_embedding_root"] = active_library.get(
+        self.settings["default_unet_root"] = library.get("default_unet_root", "")
+        self.settings["default_embedding_root"] = library.get(
             "default_embedding_root", ""
         )
-        self.settings["recipes_path"] = active_library.get("recipes_path", "")
-
-        if save:
-            self._save_settings()
+        self.settings["default_other_roots"] = self._normalize_default_other_roots(
+            library.get("default_other_roots", {})
+        )
+        self.settings["workflow_path"] = self._normalize_workflow_path(
+            library.get("workflow_path", "")
+        )
+        self.settings["wildcard_path"] = self._normalize_workflow_path(
+            library.get("wildcard_path", "")
+        )
+        self.settings["recipes_path"] = library.get("recipes_path", "")
 
     def _current_timestamp(self) -> str:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -549,6 +788,9 @@ class SettingsManager:
         default_checkpoint_root: Optional[str] = None,
         default_unet_root: Optional[str] = None,
         default_embedding_root: Optional[str] = None,
+        default_other_roots: Optional[Mapping[str, str]] = None,
+        workflow_path: Optional[str] = None,
+        wildcard_path: Optional[str] = None,
         recipes_path: Optional[str] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         base: Optional[Mapping[str, Any]] = None,
@@ -588,6 +830,29 @@ class SettingsManager:
         else:
             payload.setdefault("default_embedding_root", "")
 
+        if default_other_roots is not None:
+            payload["default_other_roots"] = self._normalize_default_other_roots(
+                default_other_roots
+            )
+        else:
+            payload["default_other_roots"] = self._normalize_default_other_roots(
+                payload.get("default_other_roots", {})
+            )
+
+        if workflow_path is not None:
+            payload["workflow_path"] = self._normalize_workflow_path(workflow_path)
+        else:
+            payload["workflow_path"] = self._normalize_workflow_path(
+                payload.get("workflow_path", "")
+            )
+
+        if wildcard_path is not None:
+            payload["wildcard_path"] = self._normalize_workflow_path(wildcard_path)
+        else:
+            payload["wildcard_path"] = self._normalize_workflow_path(
+                payload.get("wildcard_path", "")
+            )
+
         if recipes_path is not None:
             payload["recipes_path"] = recipes_path
         else:
@@ -622,6 +887,131 @@ class SettingsManager:
                     seen.add(stripped)
             normalized[key] = cleaned
         return normalized
+
+    def _normalize_default_other_roots(
+        self, value: Any, *, strict: bool = False
+    ) -> Dict[str, str]:
+        """Normalize a ``default_other_roots`` mapping ({sub_type: root path}).
+
+        Unknown sub_type keys and non-string/empty paths are dropped; with
+        ``strict=True`` unknown sub_type keys raise instead (used by ``set()``
+        so typos in API payloads surface as errors).
+        """
+        if not isinstance(value, Mapping):
+            if strict and value is not None:
+                raise ValueError("default_other_roots must be a mapping")
+            return {}
+        normalized: Dict[str, str] = {}
+        for sub_type, path in value.items():
+            if sub_type not in VALID_OTHER_SUB_TYPES:
+                if strict:
+                    raise ValueError(
+                        f"Unknown other-model sub-type '{sub_type}'; "
+                        f"expected one of {sorted(VALID_OTHER_SUB_TYPES)}"
+                    )
+                continue
+            if not isinstance(path, str):
+                continue
+            stripped = path.strip()
+            if stripped:
+                normalized[sub_type] = stripped
+        return normalized
+
+    def is_other_models_enabled(self) -> bool:
+        """Return True when the opt-in Other Models management is enabled."""
+        return bool(self.settings.get("enable_other_models", False))
+
+    def is_workflows_enabled(self) -> bool:
+        """Return True when the opt-in Workflow management is enabled."""
+        return bool(self.settings.get("enable_workflows", False))
+
+    def is_wildcards_enabled(self) -> bool:
+        """Return True when wildcard resource management is enabled."""
+        return bool(self.settings.get("enable_wildcards", False))
+
+    def get_wildcard_path(self) -> str:
+        return self._normalize_workflow_path(self.settings.get("wildcard_path", ""))
+
+    def get_workflow_path(self) -> str:
+        """Return the configured workflow library folder (empty when unset).
+
+        Workflow management keeps a single library folder, mirroring
+        ``recipes_path``. Unlike the core folder_paths keys, the value is
+        LoRA-Manager-only in both plugin and standalone mode.
+        """
+        return self._normalize_workflow_path(
+            self.settings.get("workflow_path", "")
+        )
+
+    def get_enabled_other_sub_types(self) -> List[str]:
+        """Return the enabled other-model sub_types (empty when the feature is off)."""
+        if not self.is_other_models_enabled():
+            return []
+        return normalize_other_sub_types(self.settings.get("enabled_other_sub_types"))
+
+    def is_other_sub_type_enabled(self, sub_type: Optional[str]) -> bool:
+        """Return True when ``sub_type`` is currently managed."""
+        if not sub_type:
+            return False
+        return sub_type in self.get_enabled_other_sub_types()
+
+    def _apply_other_model_settings_change(self) -> None:
+        """Rebuild other-model roots and refresh the other scanner after a toggle."""
+        try:
+            from ..config import config  # Local import to avoid circular dependency
+
+            config.refresh_other_roots()
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.debug("Failed to refresh other-model roots: %s", exc)
+
+        try:
+            from .service_registry import ServiceRegistry  # pyright: ignore[reportImportCycles]
+
+            scanner = ServiceRegistry.get_service_sync("other_scanner")
+            if scanner is not None and hasattr(scanner, "on_library_changed"):
+                # reconcile=True lets the scanner pick up newly enabled roots and
+                # purge rows for folders that are no longer managed.
+                scanner.on_library_changed(reconcile=True)
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.debug("Failed to refresh other scanner after settings change: %s", exc)
+
+    def _apply_workflow_settings_change(self) -> None:
+        """Rebuild workflow roots and refresh the workflow scanner after a toggle."""
+        try:
+            from ..config import config  # Local import to avoid circular dependency
+
+            config.refresh_workflow_roots()
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.debug("Failed to refresh workflow roots: %s", exc)
+
+        try:
+            from .service_registry import ServiceRegistry  # pyright: ignore[reportImportCycles]
+
+            scanner = ServiceRegistry.get_service_sync("workflow_scanner")
+            if scanner is not None and hasattr(scanner, "on_library_changed"):
+                # reconcile=True lets the scanner pick up newly enabled roots and
+                # purge rows for folders that are no longer managed.
+                scanner.on_library_changed(reconcile=True)
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.debug(
+                "Failed to refresh workflow scanner after settings change: %s", exc
+            )
+
+    def _apply_wildcard_settings_change(self) -> None:
+        try:
+            from ..config import config
+
+            config.refresh_wildcard_roots()
+        except Exception as exc:
+            logger.debug("Failed to refresh wildcard roots: %s", exc)
+        try:
+            from .service_registry import ServiceRegistry
+
+            scanner = ServiceRegistry.get_service_sync("wildcard_scanner")
+            if scanner is not None and hasattr(scanner, "on_library_changed"):
+                scanner.on_library_changed(reconcile=True)
+        except Exception as exc:
+            logger.debug("Failed to refresh wildcard scanner after settings change: %s", exc)
 
     def _has_configured_paths(self, folder_paths: Any) -> bool:
         if not isinstance(folder_paths, Mapping):
@@ -662,55 +1052,9 @@ class SettingsManager:
             result.add(os.path.normcase(stripped))
         return result
 
-    def _validate_folder_paths(
-        self,
-        library_name: str,
-        folder_paths: Mapping[str, Any],
-    ) -> None:
-        """Ensure folder paths do not overlap with other libraries.
-
-        Also detects checkpoints ↔ unet path overlap within the same library
-        (including via symlink resolution), which is a configuration error since
-        these model types must use separate physical folders.
-        """
-        libraries = self.settings.get("libraries", {})
-        normalized_new: Dict[str, Dict[str, str]] = {}
-        for key, values in folder_paths.items():
-            path_map: Dict[str, str] = {}
-            for value in values:
-                if not isinstance(value, str):
-                    continue
-                stripped = value.strip()
-                if not stripped:
-                    continue
-                normalized_value = os.path.normcase(os.path.normpath(stripped))
-                path_map[normalized_value] = stripped
-            if path_map:
-                normalized_new[key] = path_map
-
-        if not normalized_new:
-            return
-
-        for other_name, other in libraries.items():
-            if other_name == library_name:
-                continue
-            other_paths = other.get("folder_paths", {})
-            for key, new_paths in normalized_new.items():
-                existing = {
-                    os.path.normcase(os.path.normpath(path))
-                    for path in other_paths.get(key, [])
-                    if isinstance(path, str) and path
-                }
-                overlap = existing.intersection(new_paths.keys())
-                if overlap:
-                    collisions = ", ".join(
-                        sorted(new_paths[value] for value in overlap)
-                    )
-                    raise ValueError(
-                        f"Folder path(s) {collisions} already assigned to library '{other_name}'"
-                    )
-
-        # Checkpoints ↔ unet overlap within the same library
+    def _validate_folder_paths(self, folder_paths: Mapping[str, Any]) -> None:
+        """Reject overlapping checkpoints and unet roots, including symlinks."""
+        # Checkpoints and unet models must use separate physical folders.
         ckpt_paths = folder_paths.get("checkpoints", []) or []
         unet_paths = folder_paths.get("unet", []) or []
         if ckpt_paths and unet_paths:
@@ -725,75 +1069,6 @@ class SettingsManager:
                     f"These model types must use separate physical folders. "
                     f"Please remove one of the conflicting entries."
                 )
-
-    def _update_active_library_entry(
-        self,
-        *,
-        folder_paths: Optional[Mapping[str, Iterable[str]]] = None,
-        extra_folder_paths: Optional[Mapping[str, Iterable[str]]] = None,
-        default_lora_root: Optional[str] = None,
-        default_checkpoint_root: Optional[str] = None,
-        default_unet_root: Optional[str] = None,
-        default_embedding_root: Optional[str] = None,
-        recipes_path: Optional[str] = None,
-    ) -> bool:
-        libraries = self.settings.get("libraries", {})
-        active_name = self.settings.get("active_library")
-        if not active_name or active_name not in libraries:
-            return False
-
-        library = libraries[active_name]
-        changed = False
-
-        if folder_paths is not None:
-            normalized_paths = self._normalize_folder_paths(folder_paths)
-            if library.get("folder_paths") != normalized_paths:
-                library["folder_paths"] = normalized_paths
-                changed = True
-
-        if extra_folder_paths is not None:
-            normalized_extra_paths = self._normalize_folder_paths(extra_folder_paths)
-            if library.get("extra_folder_paths") != normalized_extra_paths:
-                library["extra_folder_paths"] = normalized_extra_paths
-                changed = True
-
-        if (
-            default_lora_root is not None
-            and library.get("default_lora_root") != default_lora_root
-        ):
-            library["default_lora_root"] = default_lora_root
-            changed = True
-
-        if (
-            default_checkpoint_root is not None
-            and library.get("default_checkpoint_root") != default_checkpoint_root
-        ):
-            library["default_checkpoint_root"] = default_checkpoint_root
-            changed = True
-
-        if (
-            default_unet_root is not None
-            and library.get("default_unet_root") != default_unet_root
-        ):
-            library["default_unet_root"] = default_unet_root
-            changed = True
-
-        if (
-            default_embedding_root is not None
-            and library.get("default_embedding_root") != default_embedding_root
-        ):
-            library["default_embedding_root"] = default_embedding_root
-            changed = True
-
-        if recipes_path is not None and library.get("recipes_path") != recipes_path:
-            library["recipes_path"] = recipes_path
-            changed = True
-
-        if changed:
-            library.setdefault("created_at", self._current_timestamp())
-            library["updated_at"] = self._current_timestamp()
-
-        return changed
 
     def _migrate_setting_keys(self) -> None:
         """Migrate legacy camelCase setting keys to snake_case"""
@@ -822,6 +1097,21 @@ class SettingsManager:
         if updated:
             logger.info("Migrated legacy setting keys to snake_case")
             self._save_settings()
+
+    def _migrate_anima_lora_block_remap(self) -> None:
+        """Normalize the boolean remap switch to its three-state form."""
+
+        if "anima_lora_block_remap" not in self.settings:
+            return
+
+        current = self.settings["anima_lora_block_remap"]
+        mode = normalize_anima_lora_remap_mode(current)
+        if current == mode:
+            return
+
+        self.settings["anima_lora_block_remap"] = mode
+        logger.info("Migrated Anima LoRA block remap setting to %r", mode)
+        self._save_settings()
 
     def _migrate_download_path_template(self):
         """Migrate old download_path_template to new download_path_templates"""
@@ -862,7 +1152,7 @@ class SettingsManager:
                 return False
 
             allowed_roots = self._get_allowed_roots(key)
-            if current and _normalize_root_identity(current) in allowed_roots:
+            if current and normalize_root_identity(current) in allowed_roots:
                 return False
 
             self.settings[setting_key] = primary_candidates[0]
@@ -885,13 +1175,47 @@ class SettingsManager:
         updated = _check_and_auto_set("unet", "default_unet_root") or updated
         updated = _check_and_auto_set("embeddings", "default_embedding_root") or updated
 
+        # Other-model default roots: one entry per enabled sub_type; candidates
+        # are the union of that sub_type's folder_paths keys (text_encoder
+        # merges the legacy 'clip' key with 'text_encoders'). When the opt-in
+        # feature is off the existing mapping is left untouched.
+        other_roots = self._normalize_default_other_roots(
+            self.settings.get("default_other_roots")
+        )
+        if self.is_other_models_enabled():
+            for sub_type in self.get_enabled_other_sub_types():
+                candidates: List[str] = []
+                candidate_identities: set[str] = set()
+                for folder_key in OTHER_SUB_TYPE_FOLDER_KEYS.get(sub_type, []):
+                    for candidate in self._get_valid_root_candidates(folder_key):
+                        identity = normalize_root_identity(candidate)
+                        if identity in candidate_identities:
+                            continue
+                        candidate_identities.add(identity)
+                        candidates.append(candidate)
+                if not candidates:
+                    continue
+                current = other_roots.get(sub_type, "")
+                if current and normalize_root_identity(current) in candidate_identities:
+                    continue
+                other_roots[sub_type] = candidates[0]
+                if current:
+                    logger.info(
+                        "Repaired stale default_other_roots[%s] from '%s' to '%s' because it is not present in primary or extra roots",
+                        sub_type,
+                        current,
+                        candidates[0],
+                    )
+                else:
+                    logger.info(
+                        "Auto-set default_other_roots[%s] to '%s'",
+                        sub_type,
+                        candidates[0],
+                    )
+                updated = True
+
         if updated:
-            self._update_active_library_entry(
-                default_lora_root=self.settings.get("default_lora_root"),
-                default_checkpoint_root=self.settings.get("default_checkpoint_root"),
-                default_unet_root=self.settings.get("default_unet_root"),
-                default_embedding_root=self.settings.get("default_embedding_root"),
-            )
+            self.settings["default_other_roots"] = other_roots
             if self._bootstrap_reason == "missing":
                 self._needs_initial_save = True
             else:
@@ -915,7 +1239,7 @@ class SettingsManager:
                 normalized = value.strip()
                 if not normalized:
                     continue
-                identity = _normalize_root_identity(normalized)
+                identity = normalize_root_identity(normalized)
                 if identity in seen:
                     continue
                 seen.add(identity)
@@ -925,7 +1249,7 @@ class SettingsManager:
     def _get_allowed_roots(self, key: str) -> set[str]:
         """Return all valid roots for a model type, including extra roots."""
 
-        return {_normalize_root_identity(path) for path in self._get_valid_root_candidates(key)}
+        return {normalize_root_identity(path) for path in self._get_valid_root_candidates(key)}
 
     def _check_environment_variables(self) -> None:
         """Check for environment variables and update settings if needed"""
@@ -934,6 +1258,15 @@ class SettingsManager:
             logger.info("Found CIVITAI_API_KEY environment variable")
             # Always use the environment variable if it exists
             self.settings["civitai_api_key"] = env_api_key
+            self._save_settings()
+
+        # Hugging Face accepts either of its conventional variable names
+        env_hf_token = os.environ.get("HF_TOKEN") or os.environ.get(
+            "HUGGING_FACE_HUB_TOKEN"
+        )
+        if env_hf_token:
+            logger.info("Found HF_TOKEN environment variable")
+            self.settings["huggingface_api_key"] = env_hf_token
             self._save_settings()
 
         # LLM provider overrides
@@ -1058,19 +1391,27 @@ class SettingsManager:
             if self._bootstrap_reason == "missing":
                 message = (
                     "LoRA Manager created a default settings.json because no configuration was found. "
-                    "Edit settings.json to add your model directories so library scanning can run."
+                    "Open Settings → Model Paths to add your model directories so library scanning can run."
                 )
             else:
                 message = (
                     "LoRA Manager could not locate any configured model directories. "
-                    "Edit settings.json to add your model folders so library scanning can run."
+                    "Open Settings → Model Paths to add your model folders so library scanning can run."
                 )
             self._add_startup_message(
                 code="missing-model-paths",
                 title="Model folders need setup",
                 message=message,
                 severity="warning",
-                actions=self._default_settings_actions(),
+                actions=[
+                    {
+                        "action": "open-model-paths-settings",
+                        "label": "Configure model folders",
+                        "type": "primary",
+                        "icon": "fas fa-cog",
+                    },
+                    *self._default_settings_actions(),
+                ],
                 dismissible=False,
             )
 
@@ -1083,24 +1424,12 @@ class SettingsManager:
         defaults = copy.deepcopy(DEFAULT_SETTINGS)
         defaults["base_model_path_mappings"] = {}
         defaults["download_path_templates"] = {}
+        defaults["download_filename_templates"] = {}
         defaults["priority_tags"] = DEFAULT_PRIORITY_TAG_CONFIG.copy()
         defaults.setdefault("folder_paths", {})
         defaults.setdefault("extra_folder_paths", {})
         defaults["auto_organize_exclusions"] = []
         defaults["metadata_refresh_skip_paths"] = []
-
-        library_name = defaults.get("active_library") or "default"
-        default_library = self._build_library_payload(
-            folder_paths=defaults.get("folder_paths", {}),
-            extra_folder_paths=defaults.get("extra_folder_paths", {}),
-            default_lora_root=defaults.get("default_lora_root"),
-            default_checkpoint_root=defaults.get("default_checkpoint_root"),
-            default_unet_root=defaults.get("default_unet_root"),
-            default_embedding_root=defaults.get("default_embedding_root"),
-            recipes_path=defaults.get("recipes_path"),
-        )
-        defaults["libraries"] = {library_name: default_library}
-        defaults["active_library"] = library_name
         return defaults
 
     def _normalize_priority_tag_config(self, value: Any) -> Dict[str, str]:
@@ -1228,11 +1557,12 @@ class SettingsManager:
 
         base_models: List[str] = []
         seen = set()
+        allowed = _get_supported_base_models()
         for raw in candidates:
             if not isinstance(raw, str):
                 continue
             token = raw.strip()
-            if not token or token not in SUPPORTED_DOWNLOAD_SKIP_BASE_MODELS:
+            if not token or token not in allowed:
                 continue
             if token in seen:
                 continue
@@ -1250,6 +1580,110 @@ class SettingsManager:
             self._save_settings()
         return base_models
 
+    def normalize_download_root_rules(
+        self, value: Any
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Normalize a ``download_root_rules`` payload.
+
+        Fault-tolerant like the other settings normalizers: unknown type keys,
+        malformed entries and unknown match types are dropped silently;
+        ``base_model`` rules keep only values from the merged CivitAI
+        base-model vocabulary (hardcoded list plus the last fetched remote
+        snapshot) while ``tag`` rules accept any free-text tag (trimmed,
+        case-insensitively deduplicated); a rule whose root is not one of the
+        configured roots for its type (folder_paths + extra_folder_paths) is
+        dropped with a warning.
+        """
+        normalized: Dict[str, List[Dict[str, Any]]] = {
+            key: [] for key in DOWNLOAD_ROOT_RULE_FOLDER_KEYS
+        }
+        if not isinstance(value, Mapping):
+            return normalized
+
+        supported_base_models: Optional[Set[str]] = None
+
+        for key, raw_rules in value.items():
+            if key not in DOWNLOAD_ROOT_RULE_FOLDER_KEYS:
+                continue
+            if not isinstance(raw_rules, Sequence) or isinstance(
+                raw_rules, (str, bytes, bytearray)
+            ):
+                continue
+            allowed_roots = self._get_allowed_roots(key)
+            for raw_rule in raw_rules:
+                if not isinstance(raw_rule, Mapping):
+                    continue
+                match_type = raw_rule.get("match_type")
+                if match_type not in ("base_model", "tag"):
+                    logger.warning(
+                        "Dropping download root rule for %s: unsupported match_type %r",
+                        key,
+                        match_type,
+                    )
+                    continue
+                match = raw_rule.get("match")
+                if not isinstance(match, Sequence) or isinstance(
+                    match, (str, bytes, bytearray)
+                ):
+                    continue
+                matched_values: List[str] = []
+                seen = set()
+                for candidate in match:
+                    if not isinstance(candidate, str):
+                        continue
+                    token = candidate.strip()
+                    if not token:
+                        continue
+                    if match_type == "base_model":
+                        if supported_base_models is None:
+                            supported_base_models = _get_supported_base_models()
+                        if token not in supported_base_models:
+                            continue
+                        dedupe_key = token
+                    else:
+                        dedupe_key = token.casefold()
+                    if dedupe_key in seen:
+                        continue
+                    seen.add(dedupe_key)
+                    matched_values.append(token)
+                if not matched_values:
+                    logger.warning(
+                        "Dropping download root rule for %s: no valid %s matches",
+                        key,
+                        match_type,
+                    )
+                    continue
+                root = raw_rule.get("root")
+                if not isinstance(root, str) or not root.strip():
+                    continue
+                root = root.strip()
+                if normalize_root_identity(root) not in allowed_roots:
+                    logger.warning(
+                        "Dropping download root rule for %s: root %s is not a "
+                        "configured root for this model type",
+                        key,
+                        root,
+                    )
+                    continue
+                normalized[key].append(
+                    {
+                        "match_type": match_type,
+                        "match": matched_values,
+                        "root": root,
+                    }
+                )
+
+        return normalized
+
+    def get_download_root_rules(self) -> Dict[str, List[Dict[str, Any]]]:
+        rules = self.normalize_download_root_rules(
+            self.settings.get("download_root_rules")
+        )
+        if rules != self.settings.get("download_root_rules"):
+            self.settings["download_root_rules"] = rules
+            self._save_settings()
+        return rules
+
     def get_skip_previously_downloaded_model_versions(self) -> bool:
         value = self.settings.get("skip_previously_downloaded_model_versions", False)
         if isinstance(value, bool):
@@ -1262,11 +1696,7 @@ class SettingsManager:
         return normalized
 
     def get_extra_folder_paths(self) -> Dict[str, List[str]]:
-        """Get extra folder paths for the active library.
-
-        These paths are only used by LoRA Manager and not shared with ComfyUI.
-        Returns a dictionary with keys like 'loras', 'checkpoints', 'embeddings', 'unet'.
-        """
+        """Get LoRA-Manager-only roots that are not shared with ComfyUI."""
         extra_paths = self.settings.get("extra_folder_paths", {})
         if not isinstance(extra_paths, dict):
             return {}
@@ -1276,17 +1706,11 @@ class SettingsManager:
         self,
         extra_folder_paths: Mapping[str, Iterable[str]],
     ) -> None:
-        """Update extra folder paths for the active library.
+        """Update LoRA-Manager-only roots after validating path overlaps."""
+        self._validate_folder_paths(extra_folder_paths)
 
-        These paths are only used by LoRA Manager and not shared with ComfyUI.
-        Validates that extra paths don't overlap with other libraries' paths.
-        """
-        active_name = self.get_active_library_name()
-        self._validate_folder_paths(active_name, extra_folder_paths)
-
-        active_library = self.get_active_library()
-        active_folder_paths = active_library.get("folder_paths", {})
-        active_lora_paths = active_folder_paths.get("loras", []) or []
+        folder_paths = self.settings.get("folder_paths", {})
+        active_lora_paths = folder_paths.get("loras", []) or []
         requested_extra_lora_paths = extra_folder_paths.get("loras", []) or []
 
         primary_real_paths = set()
@@ -1349,14 +1773,13 @@ class SettingsManager:
             collisions = ", ".join(sorted(set(overlapping_paths)))
             # Settings writes should reject new conflicting configuration instead of tolerating it.
             raise ValueError(
-                f"Extra LoRA path(s) {collisions} overlap with the active library's primary LoRA roots"
+                f"Extra LoRA path(s) {collisions} overlap with the primary LoRA roots"
             )
 
         normalized_paths = self._normalize_folder_paths(extra_folder_paths)
         self.settings["extra_folder_paths"] = normalized_paths
-        self._update_active_library_entry(extra_folder_paths=normalized_paths)
         self._save_settings()
-        logger.info("Updated extra folder paths for library '%s'", active_name)
+        logger.info("Updated extra folder paths")
 
     def get_startup_messages(self) -> List[Dict[str, Any]]:
         return [message.copy() for message in self._startup_messages]
@@ -1367,16 +1790,40 @@ class SettingsManager:
         return parse_priority_tag_string(raw_config)
 
     def resolve_priority_tag_for_model(
-        self, tags: Sequence[str] | Iterable[str], model_type: str
+        self,
+        tags: Sequence[str] | Iterable[str],
+        model_type: str,
+        *,
+        use_unsorted_fallback: bool = True,
     ) -> str:
+        """Priority tag for a model, else the first usable tag, else "".
+
+        ``use_unsorted_fallback`` substitutes the configured folder name at the
+        single point where the loop below would have returned a usable tag. It
+        deliberately does **not** run before the loop: an empty, meta-only or
+        unusable-only tag list must keep returning "" so callers' existing
+        "no tags" handling is untouched. Filename templates call this with
+        ``use_unsorted_fallback=False`` because a folder fallback should not
+        silently rename files.
+        """
         entries = self.get_priority_tag_entries(model_type)
         resolved = resolve_priority_tag(tags, entries)
         if resolved:
             return resolved
 
+        # Fall back to the first tag that is usable as a folder name. The raw
+        # tag list can contain keyword dumps that would become unusable folders
+        # and break path length limits, and Civitai mixes in structural labels
+        # like "base model" that mean nothing as a folder, so skip both (#1119).
         for tag in tags:
-            if isinstance(tag, str) and tag:
-                return tag
+            if is_civitai_meta_tag(tag):
+                continue
+            if is_usable_path_tag(tag):
+                if use_unsorted_fallback and self.get("unsorted_fallback_enabled"):
+                    configured = self.get("unsorted_fallback_folder") or ""
+                    if isinstance(configured, str) and configured.strip():
+                        return configured.strip()
+                return tag.strip()
         return ""
 
     def get_priority_tag_suggestions(self) -> Dict[str, List[str]]:
@@ -1403,9 +1850,53 @@ class SettingsManager:
 
         return os.path.abspath(os.path.normpath(os.path.expanduser(stripped)))
 
-    def _get_effective_recipes_dir(self, recipes_path: Optional[str] = None) -> str:
-        """Resolve the effective recipes directory for the active library."""
+    @staticmethod
+    def _normalize_workflow_path(value: Any) -> str:
+        """Return a normalized absolute workflow library path or ``""``."""
 
+        if not isinstance(value, str):
+            return ""
+
+        stripped = value.strip()
+        if not stripped:
+            return ""
+
+        return os.path.abspath(os.path.normpath(os.path.expanduser(stripped)))
+
+    @staticmethod
+    def _normalize_sidecar_storage_mode(value: Any) -> str:
+        """Return a valid sidecar storage mode, falling back to ``alongside``."""
+
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("alongside", "centralized"):
+                return normalized
+        return "alongside"
+
+    @staticmethod
+    def _normalize_unknown_base_model_routing(value: Any) -> str:
+        """Return a valid unknown-base-model routing target, falling back to ``diffusion_model``."""
+
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("diffusion_model", "checkpoint"):
+                return normalized
+        return "diffusion_model"
+
+    def _refresh_sidecar_storage_config(self) -> None:
+        """Rebuild dependent config state after sidecar storage settings change."""
+
+        try:
+            from ..config import config  # Local import to avoid circular dependency
+
+            config.refresh_preview_roots()
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.debug(
+                "Failed to refresh config after sidecar storage change: %s", exc
+            )
+
+    def _get_effective_recipes_dir(self, recipes_path: Optional[str] = None) -> str:
+        """Resolve the effective recipes directory."""
         normalized_custom = self._normalize_recipes_path_value(
             self.settings.get("recipes_path", "")
             if recipes_path is None
@@ -1430,6 +1921,8 @@ class SettingsManager:
         if configured_lora_roots:
             lora_root = sorted(configured_lora_roots, key=str.casefold)[0]
             return os.path.abspath(os.path.join(lora_root, "recipes"))
+
+        from ..config import config  # Local import to avoid circular dependency
 
         config_lora_roots = [
             path
@@ -1580,6 +2073,22 @@ class SettingsManager:
             except OSError:
                 pass
 
+    def update_folder_settings(
+        self,
+        folder_paths: Mapping[str, Iterable[str]],
+        *,
+        default_lora_root: str,
+        default_checkpoint_root: str,
+        default_embedding_root: str,
+    ) -> None:
+        normalized_paths = self._normalize_folder_paths(folder_paths)
+        self._validate_folder_paths(normalized_paths)
+        self.settings["folder_paths"] = normalized_paths
+        self.settings["default_lora_root"] = default_lora_root
+        self.settings["default_checkpoint_root"] = default_checkpoint_root
+        self.settings["default_embedding_root"] = default_embedding_root
+        self._save_settings()
+
     def set(self, key: str, value: Any) -> None:
         """Set setting value and save"""
         if key == "auto_organize_exclusions":
@@ -1588,42 +2097,59 @@ class SettingsManager:
             value = self.normalize_metadata_refresh_skip_paths(value)
         elif key == "download_skip_base_models":
             value = self.normalize_download_skip_base_models(value)
+        elif key == "download_root_rules":
+            value = self.normalize_download_root_rules(value)
         elif key == "mature_blur_level":
             value = self.normalize_mature_blur_level(value)
+        elif key in ("folder_paths", "extra_folder_paths") and isinstance(
+            value, Mapping
+        ):
+            value = self._normalize_folder_paths(value)
+            self._validate_folder_paths(value)
+        elif key == "default_other_roots":
+            value = self._normalize_default_other_roots(value, strict=True)
+        elif key == "enabled_other_sub_types":
+            value = normalize_other_sub_types(value)
+        elif key == "enable_other_models":
+            value = bool(value)
+        elif key == "enable_workflows":
+            value = bool(value)
+        elif key == "enable_wildcards":
+            value = bool(value)
+        elif key == "wildcard_path":
+            value = self._normalize_workflow_path(value)
+        elif key == "workflow_path":
+            value = self._normalize_workflow_path(value)
         elif key == "recipes_path":
             current_recipes_dir = self._get_effective_recipes_dir()
             value = self._normalize_recipes_path_value(value)
             target_recipes_dir = self._get_effective_recipes_dir(value)
             self._validate_recipes_storage_path(target_recipes_dir)
             self._migrate_recipes_directory(current_recipes_dir, target_recipes_dir)
+        elif key == "sidecar_storage_mode":
+            value = self._normalize_sidecar_storage_mode(value)
+        elif key == "unknown_base_model_routing":
+            value = self._normalize_unknown_base_model_routing(value)
+        elif key == "sidecar_storage_path":
+            value = self._normalize_recipes_path_value(value)
         self.settings[key] = value
         portable_switch_pending = False
         if key == "use_portable_settings" and isinstance(value, bool):
             portable_switch_pending = True
             self._prepare_portable_switch(value)
-        if key == "folder_paths" and isinstance(value, Mapping):
-            active_name = self.get_active_library_name()
-            self._validate_folder_paths(active_name, value)
-            self._update_active_library_entry(folder_paths=value)  # pyright: ignore[reportArgumentType]
-        elif key == "extra_folder_paths" and isinstance(value, Mapping):
-            active_name = self.get_active_library_name()
-            self._validate_folder_paths(active_name, value)
-            self._update_active_library_entry(extra_folder_paths=value)  # pyright: ignore[reportArgumentType]
-        elif key == "default_lora_root":
-            self._update_active_library_entry(default_lora_root=str(value))
-        elif key == "default_checkpoint_root":
-            self._update_active_library_entry(default_checkpoint_root=str(value))
-        elif key == "default_unet_root":
-            self._update_active_library_entry(default_unet_root=str(value))
-        elif key == "default_embedding_root":
-            self._update_active_library_entry(default_embedding_root=str(value))
-        elif key == "recipes_path":
-            self._update_active_library_entry(recipes_path=str(value))
-        elif key == "model_name_display":
+        if key == "model_name_display":
             self._notify_model_name_display_change(value)
         self._save_settings()
         if key == "recipes_path":
-            self._notify_library_change(self.get_active_library_name())
+            self._notify_path_settings_changed()
+        if key in ("sidecar_storage_mode", "sidecar_storage_path"):
+            self._refresh_sidecar_storage_config()
+        if key in ("enable_other_models", "enabled_other_sub_types"):
+            self._apply_other_model_settings_change()
+        if key in ("enable_workflows", "workflow_path"):
+            self._apply_workflow_settings_change()
+        if key in ("enable_wildcards", "wildcard_path"):
+            self._apply_wildcard_settings_change()
         if portable_switch_pending:
             self._finalize_portable_switch()
 
@@ -1640,6 +2166,15 @@ class SettingsManager:
 
     def _prepare_portable_switch(self, use_portable: bool) -> None:
         """Prepare switching the settings storage location."""
+
+        if is_settings_dir_pinned():
+            logger.info(
+                "Portable-mode switch ignored: settings directory is pinned via "
+                "%s/--settings-path (%s)",
+                "LORA_MANAGER_SETTINGS_DIR",
+                get_settings_dir_override(),
+            )
+            return
 
         legacy_path = get_legacy_settings_path()
         user_dir = self._get_user_config_directory()
@@ -1778,6 +2313,7 @@ class SettingsManager:
             "lora_scanner",
             "checkpoint_scanner",
             "embedding_scanner",
+            "other_scanner",
             "recipe_scanner",
         ):
             service = ServiceRegistry.get_service_sync(service_name)
@@ -1866,7 +2402,8 @@ class SettingsManager:
 
             if self._seed_template:
                 for key, value in self._seed_template.items():
-                    minimal.setdefault(key, copy.deepcopy(value))
+                    if key not in RUNTIME_ONLY_SETTING_KEYS:
+                        minimal.setdefault(key, copy.deepcopy(value))
 
             return minimal
 
@@ -1875,6 +2412,8 @@ class SettingsManager:
         minimal = {}
 
         for key, value in self.settings.items():
+            if key in RUNTIME_ONLY_SETTING_KEYS:
+                continue
             default_value = defaults.get(key)
 
             # Core settings are always saved (even if equal to default)
@@ -1892,239 +2431,16 @@ class SettingsManager:
 
         return minimal
 
-    def get_libraries(self) -> Dict[str, Dict[str, Any]]:
-        """Return a copy of the registered libraries."""
-        libraries = self.settings.get("libraries", {})
-        return copy.deepcopy(libraries)
-
-    def get_active_library_name(self) -> str:
-        """Return the currently active library name."""
-        libraries = self.settings.get("libraries", {})
-        active_name = self.settings.get("active_library")
-        if active_name and active_name in libraries:
-            return active_name
-        if libraries:
-            return next(iter(libraries.keys()))
-        return "default"
-
-    def get_active_library(self) -> Dict[str, Any]:
-        """Return a copy of the active library configuration."""
-        libraries = self.settings.get("libraries", {})
-        active_name = self.get_active_library_name()
-        return copy.deepcopy(libraries.get(active_name, {}))
-
-    def activate_library(self, library_name: str) -> None:
-        """Activate a library by name and refresh dependent services."""
-        libraries = self.settings.get("libraries", {})
-        if library_name not in libraries:
-            raise KeyError(f"Library '{library_name}' does not exist")
-
-        current_active = self.get_active_library_name()
-        if current_active == library_name:
-            # Ensure root settings stay in sync even if already active
-            self._sync_active_library_to_root(save=False)
-            self._save_settings()
-            self._notify_library_change(library_name)
-            return
-
-        self.settings["active_library"] = library_name
-        self._sync_active_library_to_root(save=False)
-        self._save_settings()
-        self._notify_library_change(library_name)
-
-    def upsert_library(
-        self,
-        library_name: str,
-        *,
-        folder_paths: Optional[Mapping[str, Iterable[str]]] = None,
-        extra_folder_paths: Optional[Mapping[str, Iterable[str]]] = None,
-        default_lora_root: Optional[str] = None,
-        default_checkpoint_root: Optional[str] = None,
-        default_unet_root: Optional[str] = None,
-        default_embedding_root: Optional[str] = None,
-        recipes_path: Optional[str] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
-        activate: bool = False,
-    ) -> Dict[str, Any]:
-        """Create or update a library definition."""
-
-        name = library_name.strip()
-        if not name:
-            raise ValueError("Library name cannot be empty")
-
-        if folder_paths is not None:
-            self._validate_folder_paths(name, folder_paths)
-
-        if extra_folder_paths is not None:
-            self._validate_folder_paths(name, extra_folder_paths)
-
-        libraries = self.settings.setdefault("libraries", {})
-        existing = libraries.get(name, {})
-
-        payload = self._build_library_payload(
-            folder_paths=folder_paths
-            if folder_paths is not None
-            else existing.get("folder_paths"),
-            extra_folder_paths=extra_folder_paths
-            if extra_folder_paths is not None
-            else existing.get("extra_folder_paths"),
-            default_lora_root=default_lora_root
-            if default_lora_root is not None
-            else existing.get("default_lora_root"),
-            default_checkpoint_root=(
-                default_checkpoint_root
-                if default_checkpoint_root is not None
-                else existing.get("default_checkpoint_root")
-            ),
-            default_unet_root=(
-                default_unet_root
-                if default_unet_root is not None
-                else existing.get("default_unet_root")
-            ),
-            default_embedding_root=(
-                default_embedding_root
-                if default_embedding_root is not None
-                else existing.get("default_embedding_root")
-            ),
-            recipes_path=(
-                recipes_path
-                if recipes_path is not None
-                else existing.get("recipes_path")
-            ),
-            metadata=metadata if metadata is not None else existing.get("metadata"),
-            base=existing,
-        )
-
-        libraries[name] = payload
-
-        if activate or not self.settings.get("active_library"):
-            self.settings["active_library"] = name
-
-        self._sync_active_library_to_root(save=False)
-        self._save_settings()
-
-        if self.settings.get("active_library") == name:
-            self._notify_library_change(name)
-
-        return payload
-
-    def create_library(
-        self,
-        library_name: str,
-        *,
-        folder_paths: Mapping[str, Iterable[str]],
-        extra_folder_paths: Optional[Mapping[str, Iterable[str]]] = None,
-        default_lora_root: str = "",
-        default_checkpoint_root: str = "",
-        default_unet_root: str = "",
-        default_embedding_root: str = "",
-        recipes_path: str = "",
-        metadata: Optional[Mapping[str, Any]] = None,
-        activate: bool = False,
-    ) -> Dict[str, Any]:
-        """Create a new library entry."""
-
-        libraries = self.settings.get("libraries", {})
-        if library_name in libraries:
-            raise ValueError(f"Library '{library_name}' already exists")
-
-        return self.upsert_library(
-            library_name,
-            folder_paths=folder_paths,
-            extra_folder_paths=extra_folder_paths,
-            default_lora_root=default_lora_root,
-            default_checkpoint_root=default_checkpoint_root,
-            default_unet_root=default_unet_root,
-            default_embedding_root=default_embedding_root,
-            recipes_path=recipes_path,
-            metadata=metadata,
-            activate=activate,
-        )
-
-    def rename_library(self, old_name: str, new_name: str) -> None:
-        """Rename an existing library."""
-
-        libraries = self.settings.get("libraries", {})
-        if old_name not in libraries:
-            raise KeyError(f"Library '{old_name}' does not exist")
-        new_name_stripped = new_name.strip()
-        if not new_name_stripped:
-            raise ValueError("New library name cannot be empty")
-        if new_name_stripped in libraries:
-            raise ValueError(f"Library '{new_name_stripped}' already exists")
-
-        libraries[new_name_stripped] = libraries.pop(old_name)
-        if self.settings.get("active_library") == old_name:
-            self.settings["active_library"] = new_name_stripped
-            active_name = new_name_stripped
-        else:
-            active_name = self.settings.get("active_library")
-
-        self._sync_active_library_to_root(save=False)
-        self._save_settings()
-
-        if active_name == new_name_stripped:
-            self._notify_library_change(new_name_stripped)
-
-    def delete_library(self, library_name: str) -> None:
-        """Remove a library definition."""
-
-        libraries = self.settings.get("libraries", {})
-        if library_name not in libraries:
-            raise KeyError(f"Library '{library_name}' does not exist")
-        if len(libraries) == 1:
-            raise ValueError("At least one library must remain")
-
-        was_active = self.settings.get("active_library") == library_name
-        libraries.pop(library_name)
-
-        if was_active:
-            new_active = next(iter(libraries.keys()))
-            self.settings["active_library"] = new_active
-        self._sync_active_library_to_root(save=False)
-        self._save_settings()
-
-        if was_active:
-            self._notify_library_change(self.settings["active_library"])
-
-    def update_active_library_paths(
-        self,
-        folder_paths: Mapping[str, Iterable[str]],
-        *,
-        extra_folder_paths: Optional[Mapping[str, Iterable[str]]] = None,
-        default_lora_root: Optional[str] = None,
-        default_checkpoint_root: Optional[str] = None,
-        default_unet_root: Optional[str] = None,
-        default_embedding_root: Optional[str] = None,
-        recipes_path: Optional[str] = None,
-    ) -> None:
-        """Update folder paths for the active library."""
-
-        active_name = self.get_active_library_name()
-        self.upsert_library(
-            active_name,
-            folder_paths=folder_paths,
-            extra_folder_paths=extra_folder_paths,
-            default_lora_root=default_lora_root,
-            default_checkpoint_root=default_checkpoint_root,
-            default_unet_root=default_unet_root,
-            default_embedding_root=default_embedding_root,
-            recipes_path=recipes_path,
-            activate=True,
-        )
-
-    def _notify_library_change(self, library_name: str) -> None:
-        """Notify dependent services that the active library changed."""
-        libraries = self.settings.get("libraries", {})
-        library_config = libraries.get(library_name, {})
-        library_snapshot = copy.deepcopy(library_config)
+    def _notify_path_settings_changed(self) -> None:
+        """Apply updated path settings and refresh dependent services."""
+        settings_snapshot = copy.deepcopy(self.settings)
 
         try:
             from ..config import config  # Local import to avoid circular dependency
 
-            config.apply_library_settings(library_snapshot)
+            config.apply_library_settings(settings_snapshot)
         except Exception as exc:  # pragma: no cover - defensive logging
-            logger.debug("Failed to apply library settings to config: %s", exc)
+            logger.debug("Failed to apply path settings to config: %s", exc)
 
         try:
             from .service_registry import ServiceRegistry  # pyright: ignore[reportImportCycles]
@@ -2133,6 +2449,7 @@ class SettingsManager:
                 "lora_scanner",
                 "checkpoint_scanner",
                 "embedding_scanner",
+                "other_scanner",
                 "recipe_scanner",
                 "model_update_service",
             ):
@@ -2144,21 +2461,25 @@ class SettingsManager:
                         Exception
                     ) as service_exc:  # pragma: no cover - defensive logging
                         logger.debug(
-                            "Service %s failed to handle library change: %s",
+                            "Service %s failed to handle path settings change: %s",
                             service_name,
                             service_exc,
                         )
         except Exception as exc:  # pragma: no cover - defensive logging
-            logger.debug("Failed to notify services about library change: %s", exc)
+            logger.debug("Failed to notify services about path settings change: %s", exc)
 
     def get_download_path_template(self, model_type: str) -> str:
         """Get download path template for specific model type
 
         Args:
-            model_type: The type of model ('lora', 'checkpoint', 'embedding')
+            model_type: The type of model ('lora', 'checkpoint', 'embedding',
+                'workflow', 'other')
 
         Returns:
-            Template string for the model type, defaults to '{base_model}/{first_tag}'
+            Template string for the model type. Falls back to the per-type
+            default in ``DEFAULT_DOWNLOAD_PATH_TEMPLATES``; unknown model types
+            resolve to an empty string (flat layout) rather than silently
+            nesting downloads under an unconfigured subfolder.
         """
         templates = self.settings.get("download_path_templates", {})
 
@@ -2182,27 +2503,62 @@ class SettingsManager:
                 logger.warning(
                     f"Failed to parse download_path_templates JSON string: {e}. Setting default values."
                 )
-                default_template = "{base_model}/{first_tag}"
-                templates = {
-                    "lora": default_template,
-                    "checkpoint": default_template,
-                    "embedding": default_template,
-                }
+                templates = dict(DEFAULT_DOWNLOAD_PATH_TEMPLATES)
                 self.settings["download_path_templates"] = templates
                 self._save_settings()
 
         # Ensure templates is a dictionary
         if not isinstance(templates, dict):
-            default_template = "{base_model}/{first_tag}"
-            templates = {
-                "lora": default_template,
-                "checkpoint": default_template,
-                "embedding": default_template,
-            }
+            templates = dict(DEFAULT_DOWNLOAD_PATH_TEMPLATES)
             self.settings["download_path_templates"] = templates
             self._save_settings()
 
-        return templates.get(model_type, "{base_model}/{first_tag}")
+        return templates.get(
+            model_type, DEFAULT_DOWNLOAD_PATH_TEMPLATES.get(model_type, "")
+        )
+
+    def get_download_filename_template(self, model_type: str) -> str:
+        """Get the download filename template for a specific model type.
+
+        Args:
+            model_type: The type of model ('lora', 'checkpoint', 'embedding',
+                'other')
+
+        Returns:
+            Template string for the model type. Empty string (the default for
+            every model type) means downloaded files keep their original
+            filename.
+        """
+        templates = self.settings.get("download_filename_templates", {})
+
+        # Handle edge case where templates might be stored as JSON string
+        if isinstance(templates, str):
+            try:
+                parsed_templates = json.loads(templates)
+                if isinstance(parsed_templates, dict):
+                    self.settings["download_filename_templates"] = parsed_templates
+                    self._save_settings()
+                    templates = parsed_templates
+                    logger.info(
+                        "Successfully parsed download_filename_templates from JSON string"
+                    )
+                else:
+                    raise ValueError("Parsed JSON is not a dictionary")
+            except (json.JSONDecodeError, ValueError) as e:
+                logger.warning(
+                    f"Failed to parse download_filename_templates JSON string: {e}. Resetting to empty templates."
+                )
+                templates = {}
+                self.settings["download_filename_templates"] = templates
+                self._save_settings()
+
+        if not isinstance(templates, dict):
+            templates = {}
+            self.settings["download_filename_templates"] = templates
+            self._save_settings()
+
+        template = templates.get(model_type, "")
+        return template if isinstance(template, str) else ""
 
 
 _SETTINGS_MANAGER: Optional["SettingsManager"] = None

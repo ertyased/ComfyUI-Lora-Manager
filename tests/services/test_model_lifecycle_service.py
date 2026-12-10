@@ -425,6 +425,52 @@ async def test_rename_model_preserves_extension(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_rename_model_records_original_file_name(tmp_path: Path):
+    old_name = "V1"
+    new_name = "flux-my-model-v3"
+
+    model_path = tmp_path / f"{old_name}.safetensors"
+    model_path.write_bytes(b"model")
+
+    metadata_path = tmp_path / f"{old_name}.metadata.json"
+    metadata_payload = {
+        "file_name": old_name,
+        "file_path": model_path.as_posix(),
+    }
+    metadata_path.write_text(json.dumps(metadata_payload))
+
+    async def metadata_loader(path: str):
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    service = ModelLifecycleService(
+        scanner=DummyScanner(),
+        metadata_manager=PassthroughMetadataManager(),
+        metadata_loader=metadata_loader,
+    )
+
+    await service.rename_model(
+        file_path=model_path.as_posix(),
+        new_file_name=new_name,
+    )
+
+    saved_metadata = json.loads((tmp_path / f"{new_name}.metadata.json").read_text())
+    assert saved_metadata["original_file_name"] == old_name
+
+    # A second rename keeps the very first recorded name.
+    second_name = "flux-my-model-v4"
+    await service.rename_model(
+        file_path=(tmp_path / f"{new_name}.safetensors").as_posix(),
+        new_file_name=second_name,
+    )
+
+    saved_metadata = json.loads(
+        (tmp_path / f"{second_name}.metadata.json").read_text()
+    )
+    assert saved_metadata["original_file_name"] == old_name
+
+
+@pytest.mark.asyncio
 async def test_rename_model_with_dotted_basename(tmp_path: Path):
     old_name = "model.v1"
     old_extension = ".gguf"
@@ -658,9 +704,9 @@ async def test_unexclude_model_restores_cache_entry(tmp_path: Path):
             self._excluded_models = [str(model_path)]
             self.updated = []
 
-        async def update_single_model_cache(self, old_path, new_path, metadata, recalculate_type=False):
+        async def update_single_model_cache(self, old_path, new_path, metadata):
             exclude_value = metadata.get("exclude") if isinstance(metadata, dict) else metadata.exclude
-            self.updated.append((old_path, new_path, exclude_value, recalculate_type))
+            self.updated.append((old_path, new_path, exclude_value))
 
     saved_metadata = []
 
@@ -688,7 +734,7 @@ async def test_unexclude_model_restores_cache_entry(tmp_path: Path):
     assert scanner._excluded_models == []
     assert saved_metadata[0][1]["exclude"] is False
     assert scanner.updated == [
-        (str(model_path), str(model_path), False, True)
+        (str(model_path), str(model_path), False)
     ]
 
 
@@ -1034,3 +1080,152 @@ async def test_delete_model_falls_back_when_staging_fails(
     # staging parent, if left behind by the rollback, holds no data).
     staging_parent = root / PENDING_DELETE_DIR_NAME
     assert not staging_parent.exists() or not any(staging_parent.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_delete_model_artifacts_removes_derived_workflow_document(tmp_path: Path):
+    from py.services.model_lifecycle_service import delete_model_artifacts
+
+    artifact = tmp_path / "pack.zip"
+    artifact.write_bytes(b"zip")
+    derived = tmp_path / "pack.workflow.json"
+    derived.write_text("{}", encoding="utf-8")
+    metadata = tmp_path / "pack.metadata.json"
+    metadata.write_text("{}", encoding="utf-8")
+
+    deleted = await delete_model_artifacts(
+        str(tmp_path), "pack", main_extension=".zip"
+    )
+
+    assert not artifact.exists()
+    assert not derived.exists()
+    assert not metadata.exists()
+    assert any(str(name).endswith("pack.workflow.json") for name in deleted)
+
+
+@pytest.mark.asyncio
+async def test_delete_model_artifacts_image_artifact_deleted_once(tmp_path: Path):
+    """An image workflow artifact doubles as its own preview: same path."""
+    from py.services.model_lifecycle_service import delete_model_artifacts
+
+    artifact = tmp_path / "flow.png"
+    artifact.write_bytes(b"png")
+
+    deleted = await delete_model_artifacts(
+        str(tmp_path), "flow", main_extension=".png"
+    )
+
+    assert not artifact.exists()
+    assert len(deleted) == len(set(deleted))
+
+
+@pytest.mark.asyncio
+async def test_rename_model_carries_derived_workflow_document(tmp_path: Path):
+    old_name = "pack"
+    new_name = "pack-renamed"
+
+    model_path = tmp_path / f"{old_name}.zip"
+    model_path.write_bytes(b"zip")
+
+    derived = tmp_path / f"{old_name}.workflow.json"
+    derived.write_text("{}", encoding="utf-8")
+
+    metadata_path = tmp_path / f"{old_name}.metadata.json"
+    metadata_payload = {
+        "file_name": old_name,
+        "file_path": model_path.as_posix(),
+    }
+    metadata_path.write_text(json.dumps(metadata_payload))
+
+    async def metadata_loader(path: str):
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    scanner = DummyScanner()
+    metadata_manager = PassthroughMetadataManager()
+    service = ModelLifecycleService(
+        scanner=scanner,
+        metadata_manager=metadata_manager,
+        metadata_loader=metadata_loader,
+    )
+
+    result = await service.rename_model(
+        file_path=model_path.as_posix(),
+        new_file_name=new_name,
+    )
+
+    assert (tmp_path / f"{new_name}.zip").exists()
+    assert (tmp_path / f"{new_name}.workflow.json").exists()
+    assert not derived.exists()
+    assert isinstance(result["new_file_path"], str)
+    assert result["new_file_path"].endswith(f"{new_name}.zip")
+
+
+@pytest.mark.asyncio
+async def test_rename_image_workflow_artifact_renames_main_file_once(tmp_path: Path):
+    """The image artifact matches both the main-file and a preview pattern."""
+    old_name = "flow"
+    new_name = "flow-renamed"
+
+    model_path = tmp_path / f"{old_name}.png"
+    model_path.write_bytes(b"png")
+
+    metadata_path = tmp_path / f"{old_name}.metadata.json"
+    metadata_payload = {
+        "file_name": old_name,
+        "file_path": model_path.as_posix(),
+        "preview_url": model_path.as_posix(),
+    }
+    metadata_path.write_text(json.dumps(metadata_payload))
+
+    async def metadata_loader(path: str):
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    scanner = DummyScanner()
+    metadata_manager = PassthroughMetadataManager()
+    service = ModelLifecycleService(
+        scanner=scanner,
+        metadata_manager=metadata_manager,
+        metadata_loader=metadata_loader,
+    )
+
+    result = await service.rename_model(
+        file_path=model_path.as_posix(),
+        new_file_name=new_name,
+    )
+
+    assert (tmp_path / f"{new_name}.png").exists()
+    assert not model_path.exists()
+    renamed = result["renamed_files"]
+    assert len(renamed) == len(set(renamed))
+
+
+@pytest.mark.asyncio
+async def test_delete_workflow_artifact_preserves_same_stem_sibling(
+    tmp_path: Path, monkeypatch
+):
+    from py import config as config_module
+    from py.services.model_lifecycle_service import delete_model_artifacts
+
+    monkeypatch.setattr(config_module.config, "workflows_roots", [tmp_path.as_posix()])
+    zip_path = tmp_path / "same.zip"
+    webp_path = tmp_path / "same.webp"
+    zip_path.write_bytes(b"zip")
+    webp_path.write_bytes(b"webp")
+
+    for base in ("same.zip", "same.webp"):
+        (tmp_path / f"{base}.metadata.json").write_text("{}", encoding="utf-8")
+        (tmp_path / f"{base}.workflow.json").write_text("{}", encoding="utf-8")
+        (tmp_path / f"{base}.preview.webp").write_bytes(b"preview")
+
+    await delete_model_artifacts(str(tmp_path), "same", main_extension=".zip")
+
+    assert not zip_path.exists()
+    assert not (tmp_path / "same.zip.metadata.json").exists()
+    assert not (tmp_path / "same.zip.workflow.json").exists()
+    assert not (tmp_path / "same.zip.preview.webp").exists()
+    assert webp_path.read_bytes() == b"webp"
+    assert (tmp_path / "same.webp.metadata.json").is_file()
+    assert (tmp_path / "same.webp.workflow.json").is_file()
+    assert (tmp_path / "same.webp.preview.webp").is_file()

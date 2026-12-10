@@ -146,7 +146,13 @@ export class ModalManager {
             });
         }
 
-        // Add batchImportModal registration
+        // Add batchImportModal registration.
+        // Deliberately no closeOnOutsideClick: batch import is a stateful,
+        // multi-step workflow (input -> progress -> results) that runs a
+        // long-lived background operation. A stray backdrop click would
+        // dismiss the modal while the import keeps running, leaving users
+        // unable to tell what is still happening (issue #1084). Close is
+        // available via the explicit X button / Cancel instead.
         const batchImportModal = document.getElementById('batchImportModal');
         if (batchImportModal) {
             this.registerModal('batchImportModal', {
@@ -154,8 +160,7 @@ export class ModalManager {
                 onClose: () => {
                     this.getModal('batchImportModal').element.style.display = 'none';
                     document.body.classList.remove('modal-open');
-                },
-                closeOnOutsideClick: true
+                }
             });
         }
 
@@ -185,18 +190,6 @@ export class ModalManager {
                 element: duplicateDeleteModal,
                 onClose: () => {
                     this.getModal('duplicateDeleteModal').element.classList.remove('show');
-                    document.body.classList.remove('modal-open');
-                }
-            });
-        }
-
-        // Add modelDuplicateDeleteModal registration
-        const modelDuplicateDeleteModal = document.getElementById('modelDuplicateDeleteModal');
-        if (modelDuplicateDeleteModal) {
-            this.registerModal('modelDuplicateDeleteModal', {
-                element: modelDuplicateDeleteModal,
-                onClose: () => {
-                    this.getModal('modelDuplicateDeleteModal').element.classList.remove('show');
                     document.body.classList.remove('modal-open');
                 }
             });
@@ -233,6 +226,30 @@ export class ModalManager {
                 element: checkUpdatesConfirmModal,
                 onClose: () => {
                     this.getModal('checkUpdatesConfirmModal').element.classList.remove('show');
+                    document.body.classList.remove('modal-open');
+                }
+            });
+        }
+
+        // Add confirmationModal registration (generic JS-driven confirmation)
+        const confirmationModal = document.getElementById('confirmationModal');
+        if (confirmationModal) {
+            this.registerModal('confirmationModal', {
+                element: confirmationModal,
+                onClose: () => {
+                    this.getModal('confirmationModal').element.classList.remove('show');
+                    document.body.classList.remove('modal-open');
+                }
+            });
+        }
+
+        // Add deleteFolderModal registration
+        const deleteFolderModal = document.getElementById('deleteFolderModal');
+        if (deleteFolderModal) {
+            this.registerModal('deleteFolderModal', {
+                element: deleteFolderModal,
+                onClose: () => {
+                    this.getModal('deleteFolderModal').element.classList.remove('show');
                     document.body.classList.remove('modal-open');
                 }
             });
@@ -342,6 +359,19 @@ export class ModalManager {
             });
         }
 
+        // Register rematchOptionsModal
+        const rematchOptionsModal = document.getElementById('rematchOptionsModal');
+        if (rematchOptionsModal) {
+            this.registerModal('rematchOptionsModal', {
+                element: rematchOptionsModal,
+                onClose: () => {
+                    this.getModal('rematchOptionsModal').element.style.display = 'none';
+                    document.body.classList.remove('modal-open');
+                },
+                closeOnOutsideClick: true
+            });
+        }
+
         document.addEventListener('keydown', this.boundHandleEscape);
         this.initialized = true;
     }
@@ -419,10 +449,11 @@ export class ModalManager {
           id === "deleteModal" ||
           id === "excludeModal" ||
           id === "duplicateDeleteModal" ||
-          id === "modelDuplicateDeleteModal" ||
           id === "clearCacheModal" ||
           id === "bulkDeleteModal" ||
           id === "checkUpdatesConfirmModal" ||
+          id === "confirmationModal" ||
+          id === "deleteFolderModal" ||
           id === "resolveFilenameConflictsModal"
         ) {
           modal.element.classList.add("show");

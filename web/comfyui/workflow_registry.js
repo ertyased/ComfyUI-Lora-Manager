@@ -1,7 +1,13 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { getAllGraphNodes, getNodeReference, getNodeFromGraph, getChildGraphs, chainCallback, getLinkFromGraph } from "./utils.js";
+import { lmUrl } from "./base_path.js";
+import { getAllGraphNodes, getNodeReference, getNodeFromGraph, getChildGraphs, chainCallback, getLinkFromGraph, hasTrackedNodeMode, interceptModeChange } from "./utils.js";
 import { ensureLmStyles } from "./lm_styles_loader.js";
+import {
+    hasLoraNodeAdapter,
+    notifyLoraNodeChanged,
+    onLoraNodeAdaptersChanged,
+} from "./lora_node_adapters.js";
 
 const DEBOUNCE_DELAY = 500;
 
@@ -190,16 +196,28 @@ function resolveTextWidget(node) {
  * @returns {boolean}
  */
 function isPromptWidgetConnected(node) {
-    if (!node || !Array.isArray(node.inputs)) {
-        return false;
-    }
-
     const targetWidget = resolveTextWidget(node);
     if (!targetWidget?.name) {
         return false;
     }
 
-    const slotIndex = findInputSlotForWidget(node, targetWidget.name);
+    return isWidgetInputConnected(node, targetWidget.name);
+}
+
+/**
+ * True when a widget is backed by a connected input. ComfyUI execution reads
+ * the linked input, so updating the widget would be a silent no-op.
+ *
+ * @param {Object} node - LiteGraph node instance
+ * @param {string} widgetName - widget / input name
+ * @returns {boolean}
+ */
+function isWidgetInputConnected(node, widgetName) {
+    if (!node || !Array.isArray(node.inputs) || !widgetName) {
+        return false;
+    }
+
+    const slotIndex = findInputSlotForWidget(node, widgetName);
     return slotIndex >= 0 && node.inputs[slotIndex]?.link != null;
 }
 
@@ -241,6 +259,172 @@ function editNodeLora(node, { name, remove, active, strength }) {
     app.graph.setDirtyCanvas(true, true);
 }
 
+/**
+ * Read the node definition input specs. ComfyUI core's uploadImage extension
+ * adds a synthetic ``upload`` input whose options carry the real image widget
+ * name (``imageInputName``), so this is the reliable capability signal.
+ *
+ * @param {Object} node - LiteGraph node instance
+ * @returns {Array<{name: string, options: Object}>}
+ */
+function getNodeInputSpecs(node) {
+    const nodeDef = node?.nodeData ?? node?.constructor?.nodeData;
+    const input = nodeDef?.input;
+    if (!input || typeof input !== "object") {
+        return [];
+    }
+
+    const specs = [];
+    for (const section of ["required", "optional"]) {
+        const entries = input[section];
+        if (!entries || typeof entries !== "object") {
+            continue;
+        }
+        for (const [name, spec] of Object.entries(entries)) {
+            if (!Array.isArray(spec)) {
+                continue;
+            }
+            const options = spec[1];
+            if (!options || typeof options !== "object") {
+                continue;
+            }
+            specs.push({ name, options });
+        }
+    }
+    return specs;
+}
+
+const IMAGE_FILE_EXTENSION_RE = /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i;
+
+/**
+ * Resolve a node's image input, if it has one.
+ *
+ * @param {Object} node - LiteGraph node instance
+ * @returns {{widgetName: string, folder: string, fallback?: boolean}|null}
+ */
+function resolveImageInput(node) {
+    for (const { name, options } of getNodeInputSpecs(node)) {
+        const hasImageUpload =
+            options.image_upload === true || options.animated_image_upload === true;
+        if (!hasImageUpload || options.video_upload === true) {
+            continue;
+        }
+
+        const widgetName =
+            typeof options.imageInputName === "string" && options.imageInputName
+                ? options.imageInputName
+                : name;
+        return {
+            widgetName,
+            folder:
+                typeof options.image_folder === "string" && options.image_folder
+                    ? options.image_folder
+                    : "input",
+        };
+    }
+
+    // Fallback for node definitions that do not expose the synthetic upload
+    // input (older frontends / custom nodes).
+    if (node?.comfyClass === "LoadImageOutput") {
+        return { widgetName: "image", folder: "output", fallback: true };
+    }
+
+    const widgets = Array.isArray(node?.widgets) ? node.widgets : [];
+    for (const name of ["image", "image_path"]) {
+        const widget = widgets.find((candidate) => candidate?.name === name);
+        if (widget) {
+            return { widgetName: name, folder: "input", fallback: true };
+        }
+    }
+
+    const fileWidget = widgets.find((candidate) => {
+        if (!["filename", "file"].includes(candidate?.name)) {
+            return false;
+        }
+        const values = candidate?.options?.values;
+        return Array.isArray(values)
+            && values.some((value) => IMAGE_FILE_EXTENSION_RE.test(String(value)));
+    });
+    return fileWidget
+        ? { widgetName: fileWidget.name, folder: "input", fallback: true }
+        : null;
+}
+
+/**
+ * Resolve the image combo widget that a send-image update should write.
+ *
+ * @param {Object} node - LiteGraph node instance
+ * @returns {{widget: Object, input: {widgetName: string, folder: string}}|null}
+ */
+function resolveImageWidget(node) {
+    if (!node || !Array.isArray(node.widgets)) {
+        return null;
+    }
+
+    const input = resolveImageInput(node);
+    if (!input) {
+        return null;
+    }
+
+    const widget = node.widgets.find((candidate) => candidate?.name === input.widgetName);
+    return widget ? { widget, input } : null;
+}
+
+/**
+ * Add a value to a combo widget's options list. LoadImage lists input files
+ * when the node is created; a newly materialized file must be added client
+ * side or the Vue select renders an empty value.
+ */
+function ensureComboValue(widget, value) {
+    const values = widget?.options?.values;
+    if (!Array.isArray(values) || typeof value !== "string" || !value) {
+        return;
+    }
+    if (!values.includes(value)) {
+        values.push(value);
+    }
+}
+
+/**
+ * One `node:property:changed` listener per graph, so a mode toggle can refresh
+ * the registry without an instance-level `mode` accessor on every candidate
+ * node. Handlers are keyed by node id; a node observed twice keeps the last
+ * handler (the registry refresh re-registers candidates on every pass).
+ */
+const trackedModeHandlersByGraph = new WeakMap();
+
+/**
+ * Subscribe `onModeChanged` to a node's tracked mode changes.
+ *
+ * @param {Object} graph - Graph owning the event bus (root graph or subgraph)
+ * @param {Object} node - LiteGraph node instance
+ * @param {() => void} onModeChanged - Called when the node's mode changes
+ * @returns {boolean} False when the graph has no event bus to subscribe to
+ */
+function observeTrackedNodeMode(graph, node, onModeChanged) {
+    if (!graph || typeof graph.events?.addEventListener !== "function") {
+        return false;
+    }
+
+    let handlers = trackedModeHandlersByGraph.get(graph);
+    if (!handlers) {
+        handlers = new Map();
+        trackedModeHandlersByGraph.set(graph, handlers);
+        graph.events.addEventListener("node:property:changed", (event) => {
+            // `graph.trigger()` dispatches a CustomEvent whose detail is the
+            // trigger payload; accept a bare payload too for older builds.
+            const detail = event?.detail ?? event;
+            if (detail?.property !== "mode") {
+                return;
+            }
+            handlers.get(detail.nodeId)?.();
+        });
+    }
+
+    handlers.set(node.id, onModeChanged);
+    return true;
+}
+
 app.registerExtension({
     name: "LoraManager.WorkflowRegistry",
 
@@ -256,8 +440,17 @@ app.registerExtension({
             this.applyWidgetUpdate(event?.detail ?? {});
         });
 
+        api.addEventListener("lm_load_workflow", (event) => {
+            this.loadWorkflowFromMessage(event?.detail ?? {});
+        });
+
         window.addEventListener("lm_marker_changed", () => {
             this.refreshRegistry();
+        });
+
+        onLoraNodeAdaptersChanged(() => {
+            this.refreshRegistry(true);
+            this.refreshCustomTriggerWords();
         });
 
         this._hookGraphChanges();
@@ -266,6 +459,7 @@ app.registerExtension({
     async afterConfigureGraph(_missingNodeTypes, _app) {
         this._log("afterConfigureGraph: workflow loaded (%s missing types)", _missingNodeTypes?.length ?? 0);
         await this.refreshRegistry();
+        this.refreshCustomTriggerWords();
     },
 
     _hookGraphChanges() {
@@ -277,15 +471,7 @@ app.registerExtension({
 
         let hooksInstalled = 0;
 
-        const scheduleRefresh = (source) => {
-            if (this._debounceTimer != null) {
-                clearTimeout(this._debounceTimer);
-            }
-            this._debounceTimer = setTimeout(() => {
-                this._debounceTimer = null;
-                this.refreshRegistry();
-            }, DEBOUNCE_DELAY);
-        };
+        const scheduleRefresh = (source) => this._scheduleRefresh(source);
 
         try {
             chainCallback(graph, "onNodeAdded", () => scheduleRefresh("onNodeAdded"));
@@ -346,11 +532,66 @@ app.registerExtension({
         this._log("%s proactive hooks installed on graph", hooksInstalled);
     },
 
+    _scheduleRefresh(source) {
+        if (this._debounceTimer != null) {
+            clearTimeout(this._debounceTimer);
+        }
+        this._debounceTimer = setTimeout(() => {
+            this._debounceTimer = null;
+            this.refreshRegistry();
+        }, DEBOUNCE_DELAY);
+    },
+
+    /**
+     * Observe mute/bypass toggles on a candidate node so the registry's
+     * `mode` field (consumed by the web UI's enabled-filter) stays fresh.
+     *
+     * Frontends that track `mode` in node shell state (1.53+) announce every
+     * write with a `node:property:changed` graph event, so this listens there
+     * and never touches the node's `mode` property. Installing an instance
+     * accessor on such frontends would shadow the tracked setter and leave
+     * Nodes 2.0 rendering the previous mode until a page reload (#1233).
+     *
+     * Only legacy frontends, where `mode` is a plain data property with no
+     * change event, fall back to interceptModeChange.
+     */
+    _ensureModeHook(node) {
+        if (!node || node.__lmRegistryModeHooked) {
+            return;
+        }
+        node.__lmRegistryModeHooked = true;
+
+        const onModeChanged = () => {
+            this._scheduleRefresh("mode");
+            if (hasLoraNodeAdapter(node)) {
+                notifyLoraNodeChanged(node);
+            }
+        };
+
+        const graph = node.graph ?? app.graph;
+        if (
+            hasTrackedNodeMode(node)
+            && observeTrackedNodeMode(graph, node, onModeChanged)
+        ) {
+            return;
+        }
+
+        interceptModeChange(node, onModeChanged);
+    },
+
+    refreshCustomTriggerWords() {
+        for (const { node } of getAllGraphNodes(app.graph)) {
+            if (hasLoraNodeAdapter(node)) {
+                notifyLoraNodeChanged(node);
+            }
+        }
+    },
+
     _log(format, ...args) {
         const ts = new Date().toISOString().slice(11, 23);
         let msg = format;
         for (const arg of args) {
-            msg = msg.replace(/%s/g, String(arg));
+            msg = msg.replace(/%s/, String(arg));
         }
         console.debug(`[LM:Registry ${ts}] ${msg}`);
     },
@@ -371,10 +612,14 @@ app.registerExtension({
                           .filter((name) => typeof name === "string" && name.length > 0)
                     : [];
 
-                const supportsLora = LORA_NODE_CLASSES.has(node.comfyClass);
+                const supportsLora =
+                    LORA_NODE_CLASSES.has(node.comfyClass) || hasLoraNodeAdapter(node);
                 const hasTargetWidget = widgetNames.some((name) => TARGET_WIDGET_NAMES.has(name));
                 const hasTextWidget = TEXT_CAPABLE_CLASSES.has(node.comfyClass);
+                const imageInput = resolveImageInput(node);
+                const hasImageWidget = Boolean(imageInput);
                 const markerRole = node.properties?.lm_marker_role ?? null;
+                const excludeSend = node.properties?.lm_exclude_send === true;
 
                 // A prompt-capable node whose text widget is wired to another
                 // node cannot have its text changed via the widget — execution
@@ -383,8 +628,17 @@ app.registerExtension({
                     hasTextWidget || markerRole === "send_prompt_target"
                         ? isPromptWidgetConnected(node)
                         : false;
+                const imageWidgetConnected = hasImageWidget
+                    ? isWidgetInputConnected(node, imageInput.widgetName)
+                    : false;
 
-                if (!supportsLora && !hasTargetWidget && !hasTextWidget && !markerRole) {
+                if (
+                    !supportsLora &&
+                    !hasTargetWidget &&
+                    !hasTextWidget &&
+                    !hasImageWidget &&
+                    !markerRole
+                ) {
                     continue;
                 }
 
@@ -392,6 +646,8 @@ app.registerExtension({
                 if (!reference) {
                     continue;
                 }
+
+                this._ensureModeHook(node);
 
                 const graphName =
                     typeof graph?.name === "string" && graph.name.trim() ? graph.name : null;
@@ -406,10 +662,15 @@ app.registerExtension({
                     comfy_class: node.comfyClass,
                     mode: node.mode,
                     marker_role: markerRole,
+                    exclude_send: excludeSend,
                     capabilities: {
                         supports_lora: supportsLora,
                         has_text_widget: hasTextWidget && !textWidgetConnected,
                         text_widget_connected: textWidgetConnected,
+                        has_image_widget: hasImageWidget,
+                        image_input_name: imageInput?.widgetName ?? null,
+                        image_folder: imageInput?.folder ?? null,
+                        image_widget_connected: imageWidgetConnected,
                         widget_names: widgetNames,
                         loras: supportsLora ? getNodeLoras(node) : undefined,
                     },
@@ -421,17 +682,18 @@ app.registerExtension({
             // Content-based dedup: skip POST if identical to last sent payload,
             // unless forced (e.g. responding to a lora_registry_refresh WS message
             // where the backend explicitly requests a re-registration).
-            // text_widget_connected is part of the fingerprint so that link
-            // connect/disconnect changes re-register the affected nodes.
+            // text_widget_connected / image_widget_connected are part of the
+            // fingerprint so that link connect/disconnect changes re-register
+            // the affected nodes.
             const fingerprint = JSON.stringify(
-                workflowNodes.map(n => `${n.graph_id}:${n.node_id}|${n.marker_role ?? ""}|${n.mode ?? 0}|${n.capabilities.text_widget_connected}`).sort()
+                workflowNodes.map(n => `${n.graph_id}:${n.node_id}|${n.marker_role ?? ""}|${n.exclude_send ? 1 : 0}|${n.mode ?? 0}|${n.capabilities.text_widget_connected}|${n.capabilities.has_image_widget ? 1 : 0}|${n.capabilities.image_input_name ?? ""}|${n.capabilities.image_widget_connected ? 1 : 0}`).sort()
             );
             if (!force && fingerprint === this._lastFingerprint) {
                 return;
             }
             this._lastFingerprint = fingerprint;
 
-            const response = await fetch("/api/lm/register-nodes", {
+            const response = await fetch(lmUrl("/api/lm/register-nodes"), {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
@@ -451,6 +713,81 @@ app.registerExtension({
             }
         } catch (error) {
             console.error("LoRA Manager: error refreshing workflow registry", error);
+        }
+    },
+
+    /**
+     * Load a workflow received from the backend onto the ComfyUI canvas.
+     *
+     * The payload (`detail`) is expected to be:
+     *   { workflow: <workflow JSON>, name: <string>, recipe_id: <string>,
+     *     lm_source?: { file_path: <string>, sha256: <string|null> } }
+     *
+     * Two formats are supported, detected by the presence of `class_type`
+     * entries (API/prompt format: { node_id: { class_type, inputs } }) versus
+     * the UI format ({ nodes: [...], links: [...] }).
+     *
+     * When `lm_source` is present (workflow library "Open in ComfyUI"), the
+     * provenance marker is stamped onto the loaded graph's `extra` so the
+     * write-back entry point (LoraManager.WorkflowWriteback) can match the
+     * open graph against the managed document.
+     *
+     * @param {Object} detail - message payload from the backend
+     */
+    async loadWorkflowFromMessage(detail) {
+        let workflow = detail?.workflow;
+        if (!workflow) {
+            console.warn("LoRA Manager: lm_load_workflow received without a workflow payload", detail);
+            return;
+        }
+
+        if (typeof workflow === "string") {
+            try {
+                workflow = JSON.parse(workflow);
+            } catch (error) {
+                console.warn("LoRA Manager: lm_load_workflow carried a non-JSON workflow string", error);
+                return;
+            }
+        }
+
+        // Mirror ComfyUI_frontend's isApiJson detection: API format maps every
+        // node id to an object with a string class_type; UI format has arrays
+        // of nodes/links instead.
+        const values = Object.values(workflow);
+        const isApiFormat = values.length > 0 && values.every((v) => v && typeof v.class_type === "string");
+
+        const workflowName = detail.name || "Recipe Workflow";
+
+        const lmSource = detail?.lm_source?.file_path
+            ? {
+                  file_path: detail.lm_source.file_path,
+                  sha256: detail.lm_source.sha256 || null,
+              }
+            : null;
+
+        try {
+            if (isApiFormat) {
+                await app.loadApiJson(workflow, workflowName);
+            } else {
+                // UI format: the marker rides the document's `extra`, which
+                // loadGraphData restores onto the graph and serializes back —
+                // it survives tab switches and browser reloads with the draft.
+                if (lmSource) {
+                    workflow.extra = { ...(workflow.extra || {}), lm_source: lmSource };
+                }
+                await app.loadGraphData(workflow, true, true, workflowName, { openSource: "file_button" });
+            }
+            // API format has no `extra` carrier, so stamp the live graph
+            // directly after the load.
+            if (lmSource && isApiFormat) {
+                const rootGraph = app.rootGraph ?? app.graph;
+                if (rootGraph) {
+                    rootGraph.extra = { ...(rootGraph.extra || {}), lm_source: lmSource };
+                }
+            }
+            this._log("workflow loaded from backend message (%s): %s", isApiFormat ? "api" : "graph", workflowName);
+        } catch (error) {
+            console.error("LoRA Manager: failed to load workflow from backend message", error);
         }
     },
 
@@ -516,6 +853,38 @@ app.registerExtension({
                 this.refreshRegistry(true);
                 return;
             }
+        } else if (action === "set_image") {
+            if (typeof value !== "string" || !value) {
+                console.warn("LoRA Manager: set_image requires a non-empty value", message);
+                return;
+            }
+
+            const resolved = resolveImageWidget(node);
+            if (!resolved) {
+                console.warn(
+                    "LoRA Manager: no image widget found on node",
+                    node.id,
+                    node.comfyClass
+                );
+                return;
+            }
+            targetWidget = resolved.widget;
+
+            // A connected input overrides the widget during execution.
+            if (isWidgetInputConnected(node, resolved.input.widgetName)) {
+                console.warn(
+                    "LoRA Manager: image widget '%s' on node %d is connected to an input; widget value cannot be changed",
+                    resolved.input.widgetName,
+                    node.id
+                );
+                this.refreshRegistry(true);
+                return;
+            }
+
+            // LoadImage built its combo values before the backend copied the
+            // file into ComfyUI's input folder. Add it so the Vue select
+            // renders the selected file.
+            ensureComboValue(targetWidget, value);
         } else if (widgetName) {
             // Legacy: find widget by name
             targetWidget = node.widgets.find((w) => w?.name === widgetName);
@@ -588,9 +957,10 @@ app.registerExtension({
 
         // ---- Update widget value ----
         const widgetIndex = node.widgets.indexOf(targetWidget);
+        const oldValue = targetWidget.value;
         let newValue = value;
 
-        if (mode === "append") {
+        if (action !== "set_image" && mode === "append") {
             const separator =
                 targetWidget.value && targetWidget.value.length > 0 ? " " : "";
             newValue = targetWidget.value + separator + value;
@@ -614,6 +984,25 @@ app.registerExtension({
             }
         }
 
+        // Image uploads normally go through node.onWidgetChanged; mirror it so
+        // the node and workflow dirty state stay consistent for programmatic
+        // image selection too.
+        if (action === "set_image" && typeof node.onWidgetChanged === "function") {
+            try {
+                node.onWidgetChanged(
+                    targetWidget.name,
+                    newValue,
+                    oldValue,
+                    targetWidget
+                );
+            } catch (changedError) {
+                console.error(
+                    "LoRA Manager: node.onWidgetChanged failed for image widget",
+                    changedError
+                );
+            }
+        }
+
         if (typeof node.setDirtyCanvas === "function") {
             node.setDirtyCanvas(true);
         }
@@ -624,6 +1013,22 @@ app.registerExtension({
 
         // ---- Visual cue: briefly highlight the updated widget ----
         this.flashWidget(node, targetWidget);
+    },
+
+    /**
+     * Resolve the flash colour from the theme token so the highlight tracks
+     * the active palette instead of hard-coding the LM brand accent.
+     */
+    _resolveFlashColor() {
+        const fallback = '#4299E0';
+        try {
+            const value = getComputedStyle(document.documentElement)
+                .getPropertyValue('--lm-accent')
+                .trim();
+            return value || fallback;
+        } catch (e) {
+            return fallback;
+        }
     },
 
     /**
@@ -644,7 +1049,7 @@ app.registerExtension({
     flashWidget(node, widget) {
         const FLASH_DURATION = 3000;
         const FADE_IN_MS = 250;
-        const VALUE_COLOR = '#4299E0'; // LM brand accent — consistent with selection/border/drop-indicator
+        const VALUE_COLOR = this._resolveFlashColor();
         const nodeId = node.id;
 
         // ---- Vue Nodes mode: CSS class for value text color ----
@@ -773,7 +1178,13 @@ app.registerExtension({
     _flashCanvasWidget(node, widget, { FLASH_DURATION, FADE_IN_MS, VALUE_COLOR }) {
         const FADE_OUT_MS = 400;
         const FADE_OUT_START = FLASH_DURATION - FADE_OUT_MS;
-        const DEFAULT_RGB = hexToRgb('#DDD'); // LiteGraph WIDGET_TEXT_COLOR
+        // Respect the active palette: LiteGraph.WIDGET_TEXT_COLOR is updated by
+        // ComfyUI whenever the color palette changes.
+        const DEFAULT_RGB = hexToRgb(
+            typeof LiteGraph !== 'undefined' && LiteGraph.WIDGET_TEXT_COLOR
+                ? LiteGraph.WIDGET_TEXT_COLOR
+                : '#DDD',
+        );
         const FLASH_RGB = hexToRgb(VALUE_COLOR);
 
         /**

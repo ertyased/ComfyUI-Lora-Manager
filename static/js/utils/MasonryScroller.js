@@ -544,6 +544,12 @@ export class MasonryScroller {
             modelCard.style.minWidth = '0';
         }
 
+        // Scroll recycling rebuilds cards from scratch, dropping `.selected`
+        // even though the filepath is still selected in state.
+        if (state.bulkMode && modelCard && state.selectedModels.has(modelCard.dataset.filepath)) {
+            modelCard.classList.add('selected');
+        }
+
         return element;
     }
 
@@ -914,7 +920,7 @@ export class MasonryScroller {
      * @returns {boolean} - True if any items were removed
      */
     removeMultipleItemsByFilePath(filePaths) {
-        if (!Array.isArray(filePaths) || filePaths.length === 0 || this.disabled || this.items.length === 0) return false;
+        if (!Array.isArray(filePaths) || filePaths.length === 0 || this.items.length === 0) return false;
 
         // Build a set for fast lookup
         const pathsToRemove = new Set(filePaths);

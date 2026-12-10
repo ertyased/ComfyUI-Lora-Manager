@@ -60,6 +60,9 @@ class StubRecipeScanner:
         self.rematch_all_calls: List[Any] = []
         self.rematch_by_id_calls: List[str] = []
         self.rematch_bulk_calls: List[List[str]] = []
+        self.rematch_all_relaxed: List[bool] = []
+        self.rematch_by_id_relaxed: List[bool] = []
+        self.rematch_bulk_relaxed: List[bool] = []
         self.rematch_results: Dict[str, Dict[str, Any]] = {}
 
         async def _noop_get_cached_data(force_refresh: bool = False) -> None:  # noqa: ARG001 - signature mirrors real scanner
@@ -131,7 +134,7 @@ class StubRecipeScanner:
     def reset_cancellation(self) -> None:
         self.reset_calls += 1
 
-    async def rematch_all_recipes(self, progress_callback=None):
+    async def rematch_all_recipes(self, progress_callback=None, *, relaxed: bool = False):
         """Run a canned rematch-all run, mirroring the real progress events."""
         if progress_callback:
             await progress_callback({"status": "started"})
@@ -142,6 +145,7 @@ class StubRecipeScanner:
                 {"status": "completed", "rematched": 1, "skipped": 0, "errors": 0, "total": 1}
             )
         self.rematch_all_calls.append(progress_callback)
+        self.rematch_all_relaxed.append(relaxed)
         return {
             "success": True,
             "status": "completed",
@@ -151,14 +155,20 @@ class StubRecipeScanner:
             "total": 1,
         }
 
-    async def rematch_recipe_by_id(self, recipe_id: str) -> Dict[str, Any]:
+    async def rematch_recipe_by_id(
+        self, recipe_id: str, *, relaxed: bool = False
+    ) -> Dict[str, Any]:
         self.rematch_by_id_calls.append(recipe_id)
+        self.rematch_by_id_relaxed.append(relaxed)
         if recipe_id not in self.rematch_results:
             raise RecipeNotFoundError(f"Recipe not found: {recipe_id}")
         return self.rematch_results[recipe_id]
 
-    async def rematch_recipes_bulk(self, recipe_ids: List[str]) -> Dict[str, Any]:
+    async def rematch_recipes_bulk(
+        self, recipe_ids: List[str], *, relaxed: bool = False
+    ) -> Dict[str, Any]:
         self.rematch_bulk_calls.append(list(recipe_ids))
+        self.rematch_bulk_relaxed.append(relaxed)
         total = len(recipe_ids)
         rematched = 0
         skipped = 0
@@ -197,6 +207,12 @@ class StubAnalysisService:
         self.upload_calls: List[bytes] = []
         self.remote_calls: List[Optional[str]] = []
         self.local_calls: List[Optional[str]] = []
+        self.local_ignore_recipe_metadata_calls: List[bool] = []
+        self.widget_analysis_calls: List[Any] = []
+        self.widget_result = SimpleNamespace(
+            payload={"metadata": {"loras": ""}, "image_bytes": b"widget-image"},
+            status=200,
+        )
         self.result = SimpleNamespace(payload={"loras": []}, status=200)
         self._recipe_parser_factory: Any = None
         StubAnalysisService.instances.append(self)
@@ -218,15 +234,21 @@ class StubAnalysisService:
         return self.result
 
     async def analyze_local_image(
-        self, *, file_path: Optional[str], recipe_scanner
+        self,
+        *,
+        file_path: Optional[str],
+        recipe_scanner,
+        ignore_recipe_metadata: bool = False,
     ) -> SimpleNamespace:  # noqa: D401
         if self.raise_for_local:
             raise self.raise_for_local
         self.local_calls.append(file_path)
+        self.local_ignore_recipe_metadata_calls.append(ignore_recipe_metadata)
         return self.result
 
     async def analyze_widget_metadata(self, *, recipe_scanner) -> SimpleNamespace:
-        return SimpleNamespace(payload={"metadata": {}, "image_bytes": b""}, status=200)
+        self.widget_analysis_calls.append(recipe_scanner)
+        return self.widget_result
 
 
 class StubPersistenceService:
@@ -236,6 +258,7 @@ class StubPersistenceService:
 
     def __init__(self, **_: Any) -> None:
         self.save_calls: List[Dict[str, Any]] = []
+        self.widget_calls: List[Dict[str, Any]] = []
         self.delete_calls: List[str] = []
         self.move_calls: List[Dict[str, str]] = []
         self.update_calls: List[Dict[str, Any]] = []
@@ -257,6 +280,7 @@ class StubPersistenceService:
         extension=None,
         recipe_id=None,
         target_dir=None,
+        skip_optimize=False,
     ) -> SimpleNamespace:  # noqa: D401
         self.save_calls.append(
             {
@@ -269,6 +293,7 @@ class StubPersistenceService:
                 "extension": extension,
                 "recipe_id": recipe_id,
                 "target_dir": target_dir,
+                "skip_optimize": skip_optimize,
             }
         )
         return self.save_result
@@ -311,6 +336,28 @@ class StubPersistenceService:
     ) -> SimpleNamespace:  # pragma: no cover
         return SimpleNamespace(payload={"success": True}, status=200)
 
+    async def reconnect_checkpoint(
+        self, *, recipe_scanner, recipe_id: str, target_name: str
+    ) -> SimpleNamespace:  # pragma: no cover
+        return SimpleNamespace(payload={"success": True}, status=200)
+
+    async def restore_checkpoint(
+        self, *, recipe_scanner, recipe_id: str
+    ) -> SimpleNamespace:  # pragma: no cover
+        return SimpleNamespace(payload={"success": True}, status=200)
+
+    async def get_checkpoint_reconnect_suggestions(
+        self, *, recipe_scanner, recipe_id: str, query: str | None = None
+    ) -> SimpleNamespace:  # pragma: no cover
+        return SimpleNamespace(
+            payload={"success": True, "suggestions": []}, status=200
+        )
+
+    async def mark_checkpoint_hash_invalid(
+        self, *, recipe_scanner, recipe_id: str, hash_invalid: bool = True
+    ) -> SimpleNamespace:  # pragma: no cover
+        return SimpleNamespace(payload={"success": True}, status=200)
+
     async def bulk_delete(
         self, *, recipe_scanner, recipe_ids: List[str]
     ) -> SimpleNamespace:  # pragma: no cover
@@ -319,9 +366,24 @@ class StubPersistenceService:
         )
 
     async def save_recipe_from_widget(
-        self, *, recipe_scanner, metadata: Dict[str, Any], image_bytes: bytes
+        self,
+        *,
+        recipe_scanner,
+        metadata: Dict[str, Any],
+        image_bytes: bytes,
+        workflow: Any = None,
     ) -> SimpleNamespace:  # pragma: no cover
-        return SimpleNamespace(payload={"success": True}, status=200)
+        self.widget_calls.append(
+            {
+                "recipe_scanner": recipe_scanner,
+                "metadata": metadata,
+                "image_bytes": image_bytes,
+                "workflow": workflow,
+            }
+        )
+        return SimpleNamespace(
+            payload={"success": True, "has_workflow": workflow is not None}, status=200
+        )
 
 
 class StubSharingService:
@@ -439,6 +501,33 @@ async def recipe_harness(
         StubAnalysisService.instances.clear()
         StubPersistenceService.instances.clear()
         StubSharingService.instances.clear()
+
+
+async def test_save_from_widget_forwards_workflow_body(monkeypatch, tmp_path: Path) -> None:
+    """The opt-in workflow arrives through a real JSON body and is handed to
+    the persistence layer; the response reports whether it was embedded."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        workflow = {"nodes": [{"id": 1}], "last_node_id": 1}
+
+        response = await harness.client.post(
+            "/api/lm/recipes/save-from-widget", json={"workflow": workflow}
+        )
+        payload = await response.json()
+
+        assert response.status == 200
+        assert payload["has_workflow"] is True
+        assert harness.persistence.widget_calls[0]["workflow"] == workflow
+
+
+async def test_save_from_widget_without_body_still_saves(monkeypatch, tmp_path: Path) -> None:
+    """The long-standing body-less POST must keep working unchanged."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post("/api/lm/recipes/save-from-widget")
+        payload = await response.json()
+
+        assert response.status == 200
+        assert payload["has_workflow"] is False
+        assert harness.persistence.widget_calls[0]["workflow"] is None
 
 
 async def test_list_recipes_provides_file_urls(monkeypatch, tmp_path: Path) -> None:
@@ -630,6 +719,68 @@ async def test_list_recipes_passes_checkpoint_hash_filter(
         assert payload["items"] == []
         assert harness.scanner.last_paginated_params is not None
         assert harness.scanner.last_paginated_params["checkpoint_hash"] == "ckpt123"
+
+
+async def test_list_recipes_passes_lora_availability_filter(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.get(
+            "/api/lm/recipes?lora_availability=missing,deleted"
+        )
+        payload = await response.json()
+
+        assert response.status == 200
+        assert payload["items"] == []
+        assert harness.scanner.last_paginated_params is not None
+        filters = harness.scanner.last_paginated_params["filters"]
+        assert filters["lora_availability"] == {"missing", "deleted"}
+
+
+async def test_list_recipes_ignores_invalid_lora_availability_values(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        # Valid values are kept, invalid ones dropped
+        response = await harness.client.get(
+            "/api/lm/recipes?lora_availability=bogus,ready"
+        )
+        assert response.status == 200
+        assert harness.scanner.last_paginated_params is not None
+        filters = harness.scanner.last_paginated_params["filters"]
+        assert filters["lora_availability"] == {"ready"}
+
+        # No valid values at all -> no availability filter
+        response = await harness.client.get("/api/lm/recipes?lora_availability=bogus")
+        assert response.status == 200
+        assert harness.scanner.last_paginated_params is not None
+        filters = harness.scanner.last_paginated_params["filters"]
+        assert "lora_availability" not in filters
+
+
+async def test_list_recipes_passes_has_workflow_filter(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.get("/api/lm/recipes?has_workflow=true")
+        payload = await response.json()
+
+        assert response.status == 200
+        assert payload["items"] == []
+        assert harness.scanner.last_paginated_params is not None
+        filters = harness.scanner.last_paginated_params["filters"]
+        assert filters["has_workflow"] is True
+
+
+async def test_list_recipes_ignores_non_true_has_workflow(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.get("/api/lm/recipes?has_workflow=bogus")
+        assert response.status == 200
+        assert harness.scanner.last_paginated_params is not None
+        filters = harness.scanner.last_paginated_params["filters"]
+        assert "has_workflow" not in filters
 
 
 async def test_get_recipes_for_checkpoint(monkeypatch, tmp_path: Path) -> None:
@@ -1117,6 +1268,47 @@ async def test_get_recipe_syntax(monkeypatch, tmp_path: Path) -> None:
         # Test error path
         response_404 = await harness.client.get("/api/lm/recipe/non-existent/syntax")
         assert response_404.status == 404
+
+
+async def test_get_recipe_syntax_single_index(monkeypatch, tmp_path: Path) -> None:
+    """?index=N copies one entry; bad indexes map to 400, not 500."""
+
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        recipe_id = "test-recipe-id"
+        harness.scanner.recipes[recipe_id] = {
+            "id": recipe_id,
+            "title": "Syntax Test",
+            "loras": [{"name": "lora1", "weight": 0.5}],
+        }
+
+        async def fake_get_recipe_lora_syntax_token(rid, index):
+            if rid != recipe_id:
+                raise RecipeNotFoundError(f"Recipe {rid} not found")
+            if index == 7:
+                raise IndexError("LoRA index out of range")
+            if index == 8:
+                raise ValueError("No syntax available for this LoRA")
+            return "<lora:lora1:0.5>"
+
+        harness.scanner.get_recipe_lora_syntax_token = (  # pyright: ignore[reportAttributeAccessIssue]
+            fake_get_recipe_lora_syntax_token
+        )
+
+        response = await harness.client.get(
+            f"/api/lm/recipe/{recipe_id}/syntax?index=0"
+        )
+        payload = await response.json()
+        assert response.status == 200
+        assert payload == {"success": True, "syntax": "<lora:lora1:0.5>"}
+
+        for query in ("index=abc", "index=7", "index=8"):
+            bad = await harness.client.get(
+                f"/api/lm/recipe/{recipe_id}/syntax?{query}"
+            )
+            assert bad.status == 400
+
+        missing = await harness.client.get("/api/lm/recipe/non-existent/syntax?index=0")
+        assert missing.status == 404
 
 
 async def test_batch_import_start_success(monkeypatch, tmp_path: Path) -> None:
@@ -1807,18 +1999,12 @@ async def test_create_from_example_does_not_recompute_stored_autov3(
 def _clean_recipe_run_progress_state():
     """Keep the shared WS manager run-state isolated between tests."""
     ws_manager._recipe_rematch_progress = None
-    ws_manager._recipe_repair_progress = None
     yield
     ws_manager._recipe_rematch_progress = None
-    ws_manager._recipe_repair_progress = None
 
 
 def _set_rematch_running(status: str = "processing") -> None:
     ws_manager._recipe_rematch_progress = {"status": status}
-
-
-def _set_repair_running(status: str = "processing") -> None:
-    ws_manager._recipe_repair_progress = {"status": status}
 
 
 async def test_rematch_recipes_starts_background_run(monkeypatch, tmp_path: Path) -> None:
@@ -1843,15 +2029,6 @@ async def test_rematch_recipes_409_when_rematch_running(monkeypatch, tmp_path: P
         assert payload["success"] is False
         assert "already in progress" in payload["error"].lower()
 
-
-async def test_rematch_recipes_409_when_repair_running(monkeypatch, tmp_path: Path) -> None:
-    async with recipe_harness(monkeypatch, tmp_path) as harness:
-        _set_repair_running()
-        response = await harness.client.post("/api/lm/recipes/rematch")
-        payload = await response.json()
-        assert response.status == 409
-        assert payload["success"] is False
-        assert "already in progress" in payload["error"].lower()
 
 
 async def test_rematch_recipe_409_when_rematch_running(monkeypatch, tmp_path: Path) -> None:
@@ -1940,6 +2117,82 @@ async def test_rematch_recipe_maps_not_found_to_404(monkeypatch, tmp_path: Path)
         assert harness.scanner.rematch_by_id_calls == ["ghost"]
 
 
+async def test_rematch_recipes_passes_relaxed_flag_from_body(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post(
+            "/api/lm/recipes/rematch", json={"relaxed": True}
+        )
+        payload = await response.json()
+        assert response.status == 200, payload
+        await asyncio.sleep(0.1)
+        assert harness.scanner.rematch_all_relaxed == [True]
+
+
+async def test_rematch_recipes_relaxed_defaults_to_false(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post("/api/lm/recipes/rematch")
+        payload = await response.json()
+        assert response.status == 200, payload
+        await asyncio.sleep(0.1)
+        assert harness.scanner.rematch_all_relaxed == [False]
+
+
+async def test_rematch_recipes_relaxed_query_param_fallback(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post("/api/lm/recipes/rematch?relaxed=true")
+        payload = await response.json()
+        assert response.status == 200, payload
+        await asyncio.sleep(0.1)
+        assert harness.scanner.rematch_all_relaxed == [True]
+
+
+async def test_rematch_recipes_bulk_passes_relaxed_flag_from_body(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post(
+            "/api/lm/recipes/rematch-bulk",
+            json={"recipe_ids": ["r1"], "relaxed": True},
+        )
+        payload = await response.json()
+        assert response.status == 200, payload
+        assert harness.scanner.rematch_bulk_relaxed == [True]
+
+
+async def test_rematch_recipes_bulk_relaxed_query_param_fallback(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post(
+            "/api/lm/recipes/rematch-bulk?relaxed=true",
+            json={"recipe_ids": ["r1"]},
+        )
+        payload = await response.json()
+        assert response.status == 200, payload
+        assert harness.scanner.rematch_bulk_relaxed == [True]
+
+
+async def test_rematch_recipe_passes_relaxed_flag_from_query(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        harness.scanner.rematch_results = {
+            "abc123": {"success": True, "rematched": 1},
+        }
+        response = await harness.client.post(
+            "/api/lm/recipe/abc123/rematch?relaxed=true"
+        )
+        payload = await response.json()
+        assert response.status == 200, payload
+        assert harness.scanner.rematch_by_id_relaxed == [True]
+
+
 async def test_get_rematch_progress_404_when_no_progress(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -1966,10 +2219,10 @@ async def test_find_duplicates_defaults_to_fingerprint_only(
     monkeypatch, tmp_path: Path
 ) -> None:
     async with recipe_harness(monkeypatch, tmp_path) as harness:
-        harness.scanner.recipes = {
-            "r1": {"id": "r1", "title": "One", "modified": 100},
-            "r2": {"id": "r2", "title": "Two", "modified": 200},
-        }
+        harness.scanner.cached_raw = [
+            {"id": "r1", "title": "One", "modified": 100},
+            {"id": "r2", "title": "Two", "modified": 200},
+        ]
         harness.scanner.duplicate_groups_override = {"abc:0.8": ["r1", "r2"]}
         harness.scanner.duplicate_source_groups_override = {}
 
@@ -1991,12 +2244,12 @@ async def test_find_duplicates_forwards_include_prompt_and_assigns_unique_keys(
     monkeypatch, tmp_path: Path
 ) -> None:
     async with recipe_harness(monkeypatch, tmp_path) as harness:
-        harness.scanner.recipes = {
-            "r1": {"id": "r1", "title": "One", "modified": 100},
-            "r2": {"id": "r2", "title": "Two", "modified": 200},
-            "r3": {"id": "r3", "title": "Three", "modified": 300},
-            "r4": {"id": "r4", "title": "Four", "modified": 400},
-        }
+        harness.scanner.cached_raw = [
+            {"id": "r1", "title": "One", "modified": 100},
+            {"id": "r2", "title": "Two", "modified": 200},
+            {"id": "r3", "title": "Three", "modified": 300},
+            {"id": "r4", "title": "Four", "modified": 400},
+        ]
         harness.scanner.duplicate_groups_override = {"abc:0.8\x1fa girl": ["r1", "r2"]}
         harness.scanner.duplicate_source_groups_override = {
             "civitai.com/images/9": ["r3", "r4"]
@@ -2013,3 +2266,573 @@ async def test_find_duplicates_forwards_include_prompt_and_assigns_unique_keys(
         assert len(groups) == 2
         assert {g["type"] for g in groups} == {"fingerprint", "source_path"}
         assert len({g["key"] for g in groups}) == 2
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint reconnect routes (manual remediation for recipe.checkpoint)
+# ---------------------------------------------------------------------------
+
+
+async def test_checkpoint_reconnect_route(monkeypatch, tmp_path: Path) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post(
+            "/api/lm/recipe/checkpoint/reconnect",
+            json={"recipe_id": "r1", "target_name": "main"},
+        )
+        payload = await response.json()
+        assert response.status == 200
+        assert payload["success"] is True
+
+
+async def test_checkpoint_reconnect_route_requires_target_name(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post(
+            "/api/lm/recipe/checkpoint/reconnect",
+            json={"recipe_id": "r1"},
+        )
+        assert response.status == 400
+
+
+async def test_checkpoint_restore_route(monkeypatch, tmp_path: Path) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post(
+            "/api/lm/recipe/checkpoint/restore",
+            json={"recipe_id": "r1"},
+        )
+        payload = await response.json()
+        assert response.status == 200
+        assert payload["success"] is True
+
+
+async def test_checkpoint_restore_route_requires_recipe_id(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post(
+            "/api/lm/recipe/checkpoint/restore",
+            json={},
+        )
+        assert response.status == 400
+
+
+async def test_checkpoint_reconnect_suggestions_route(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.get(
+            "/api/lm/recipe/r1/checkpoint/reconnect-suggestions?query=main"
+        )
+        payload = await response.json()
+        assert response.status == 200
+        assert payload["success"] is True
+        assert payload["suggestions"] == []
+
+
+async def test_checkpoint_reconnect_suggestions_route_without_query(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.get(
+            "/api/lm/recipe/r1/checkpoint/reconnect-suggestions"
+        )
+        payload = await response.json()
+        assert response.status == 200
+        assert payload["success"] is True
+
+
+async def test_checkpoint_mark_hash_invalid_route(monkeypatch, tmp_path: Path) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post(
+            "/api/lm/recipe/checkpoint/mark-hash-invalid",
+            json={"recipe_id": "r1"},
+        )
+        payload = await response.json()
+        assert response.status == 200
+        assert payload["success"] is True
+
+
+async def test_checkpoint_mark_hash_invalid_route_requires_recipe_id(
+    monkeypatch, tmp_path: Path
+) -> None:
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        response = await harness.client.post(
+            "/api/lm/recipe/checkpoint/mark-hash-invalid",
+            json={},
+        )
+        assert response.status == 400
+
+
+async def test_reimport_without_source_path_falls_back_to_recipe_file(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Drag & drop imports record no source_path; re-import must fall back to
+    the recipe's own saved image and re-parse ignoring the recipe metadata."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        recipe_file = harness.tmp_dir / "recipes" / "rec1.webp"
+        recipe_file.parent.mkdir(parents=True, exist_ok=True)
+        recipe_file.write_bytes(b"fake-image")
+
+        harness.scanner.recipes["rec1"] = {
+            "id": "rec1",
+            "title": "Old title",
+            "file_path": str(recipe_file),
+            "tags": ["tag1"],
+            # no source_path on purpose
+        }
+        harness.analysis.result = SimpleNamespace(
+            payload={
+                "success": True,
+                "recipe_id": "new-rec",
+                "loras": [],
+            },
+            status=200,
+        )
+        harness.persistence.save_result = SimpleNamespace(
+            payload={"success": True, "recipe_id": "new-rec"}, status=200
+        )
+
+        response = await harness.client.post("/api/lm/recipe/rec1/reimport")
+        payload = await response.json()
+
+        assert response.status == 200
+        assert payload["success"] is True
+        assert payload["old_recipe_id"] == "rec1"
+        assert payload["recipe_id"] == "new-rec"
+        # Local analysis is used on the saved image, ignoring recipe metadata.
+        assert harness.analysis.local_calls == [str(recipe_file)]
+        assert harness.analysis.local_ignore_recipe_metadata_calls == [True]
+        # The old recipe is deleted after the fresh save.
+        assert harness.persistence.delete_calls == ["rec1"]
+        # The already-optimized preview image must be stored verbatim.
+        assert harness.persistence.save_calls[-1]["skip_optimize"] is True
+        assert harness.persistence.save_calls[-1]["image_bytes"] == b"fake-image"
+        # The fallback source is the recipe's own previous preview, which gets
+        # deleted with the old recipe — it must not be recorded as source_path.
+        assert harness.persistence.save_calls[-1]["metadata"]["source_path"] == ""
+        # User edits (title, tags) are carried over to the new recipe.
+        assert harness.persistence.update_calls[-1]["recipe_id"] == "new-rec"
+        assert harness.persistence.update_calls[-1]["updates"]["title"] == "Old title"
+        assert harness.persistence.update_calls[-1]["updates"]["tags"] == ["tag1"]
+
+
+async def test_reimport_with_dangling_source_path_falls_back_to_recipe_file(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A source_path pointing to a deleted file (left by an earlier re-import)
+    must not block re-import: fall back to the recipe's own saved image and
+    clear the dangling source_path."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        recipe_file = harness.tmp_dir / "recipes" / "rec3.webp"
+        recipe_file.parent.mkdir(parents=True, exist_ok=True)
+        recipe_file.write_bytes(b"fake-image")
+
+        harness.scanner.recipes["rec3"] = {
+            "id": "rec3",
+            "title": "Dangling source",
+            "file_path": str(recipe_file),
+            "tags": [],
+            # Dangling local path: the file no longer exists.
+            "source_path": str(harness.tmp_dir / "recipes" / "deleted.webp"),
+        }
+        harness.analysis.result = SimpleNamespace(
+            payload={"success": True, "recipe_id": "new-rec-3", "loras": []},
+            status=200,
+        )
+        harness.persistence.save_result = SimpleNamespace(
+            payload={"success": True, "recipe_id": "new-rec-3"}, status=200
+        )
+
+        response = await harness.client.post("/api/lm/recipe/rec3/reimport")
+        payload = await response.json()
+
+        assert response.status == 200
+        assert payload["success"] is True
+        assert payload["recipe_id"] == "new-rec-3"
+        assert harness.analysis.local_calls == [str(recipe_file)]
+        assert harness.persistence.delete_calls == ["rec3"]
+        # The dangling path is not carried over to the new recipe.
+        assert harness.persistence.save_calls[-1]["metadata"]["source_path"] == ""
+
+
+async def test_reimport_with_accessible_local_source_keeps_source_path(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """When the recorded source_path is an existing external file, it remains
+    the source of truth and stays recorded on the new recipe."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        source_file = harness.tmp_dir / "imports" / "original.png"
+        source_file.parent.mkdir(parents=True, exist_ok=True)
+        source_file.write_bytes(b"original-image")
+        recipe_file = harness.tmp_dir / "recipes" / "rec4.webp"
+        recipe_file.parent.mkdir(parents=True, exist_ok=True)
+        recipe_file.write_bytes(b"fake-image")
+
+        harness.scanner.recipes["rec4"] = {
+            "id": "rec4",
+            "title": "External source",
+            "file_path": str(recipe_file),
+            "tags": [],
+            "source_path": str(source_file),
+        }
+        harness.analysis.result = SimpleNamespace(
+            payload={"success": True, "recipe_id": "new-rec-4", "loras": []},
+            status=200,
+        )
+        harness.persistence.save_result = SimpleNamespace(
+            payload={"success": True, "recipe_id": "new-rec-4"}, status=200
+        )
+
+        response = await harness.client.post("/api/lm/recipe/rec4/reimport")
+        payload = await response.json()
+
+        assert response.status == 200
+        assert payload["success"] is True
+        # The external source file is re-parsed, not the recipe preview.
+        assert harness.analysis.local_calls == [str(source_file)]
+        assert harness.persistence.save_calls[-1]["metadata"]["source_path"] == str(
+            source_file
+        )
+
+
+async def test_reimport_without_any_source_returns_400(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Recipes with neither source_path nor an accessible image cannot re-import."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        harness.scanner.recipes["rec2"] = {
+            "id": "rec2",
+            "title": "No source",
+            "file_path": str(harness.tmp_dir / "recipes" / "missing.webp"),
+        }
+
+        response = await harness.client.post("/api/lm/recipe/rec2/reimport")
+        payload = await response.json()
+
+        assert response.status == 400
+        assert payload["success"] is False
+        assert harness.analysis.local_calls == []
+        assert harness.persistence.delete_calls == []
+
+
+async def test_get_recipe_detail_includes_recipe_json_path(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The detail response exposes the recipe JSON path for open-location UI."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        recipes_dir = Path(harness.scanner.recipes_dir)
+        recipes_dir.mkdir(parents=True, exist_ok=True)
+        harness.scanner.recipes["recipe-1"] = {
+            "id": "recipe-1",
+            "title": "Demo",
+            "file_path": str(recipes_dir / "recipe-1.png"),
+        }
+        json_file = recipes_dir / "recipe-1.recipe.json"
+        json_file.write_text("{}", encoding="utf-8")
+
+        response = await harness.client.get("/api/lm/recipe/recipe-1")
+        assert response.status == 200
+        payload = await response.json()
+        assert payload["recipe_json_path"] == str(json_file)
+
+        # Without the JSON file on disk the key is omitted entirely.
+        json_file.unlink()
+        response = await harness.client.get("/api/lm/recipe/recipe-1")
+        assert response.status == 200
+        payload = await response.json()
+        assert "recipe_json_path" not in payload
+
+
+def test_strip_trailing_ellipsis_helper() -> None:
+    """The repair helper only removes trailing ``...`` runs."""
+    handler = recipe_handlers.RecipeListingHandler
+
+    assert handler._strip_trailing_ellipsis("a cat...") == "a cat"
+    assert handler._strip_trailing_ellipsis("a cat...   ") == "a cat"
+    assert handler._strip_trailing_ellipsis("a cat......") == "a cat"
+    assert handler._strip_trailing_ellipsis("...") == ""
+    assert handler._strip_trailing_ellipsis("a cat..") is None
+    assert handler._strip_trailing_ellipsis("a cat") is None
+    assert handler._strip_trailing_ellipsis("a cat\u2026") is None
+    assert handler._strip_trailing_ellipsis(None) is None
+
+
+async def test_get_recipe_repairs_legacy_trailing_prompt_ellipsis(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Loading a recipe detail strips the legacy trailing ``...`` and persists it."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        recipes_dir = Path(harness.scanner.recipes_dir)
+        recipes_dir.mkdir(parents=True, exist_ok=True)
+        recipe_id = "recipe-ellipsis"
+        recipe = {
+            "id": recipe_id,
+            "title": "Legacy",
+            "file_path": str(recipes_dir / f"{recipe_id}.png"),
+            "gen_params": {
+                "prompt": "a cat...",
+                "negative_prompt": "blurry......",
+                "steps": 20,
+            },
+        }
+        harness.scanner.recipes[recipe_id] = recipe
+        (recipes_dir / f"{recipe_id}.recipe.json").write_text(
+            json.dumps(recipe), encoding="utf-8"
+        )
+
+        update_calls: List[tuple[str, Dict[str, Any]]] = []
+
+        async def fake_update_recipe_metadata(
+            target_id: str, metadata: Dict[str, Any]
+        ) -> bool:
+            update_calls.append((target_id, metadata))
+            return True
+
+        monkeypatch.setattr(
+            harness.scanner,
+            "update_recipe_metadata",
+            fake_update_recipe_metadata,
+            raising=False,
+        )
+
+        response = await harness.client.get(f"/api/lm/recipe/{recipe_id}")
+        assert response.status == 200
+        payload = await response.json()
+
+        assert payload["gen_params"] == {
+            "prompt": "a cat",
+            "negative_prompt": "blurry",
+            "steps": 20,
+        }
+        assert update_calls == [
+            (
+                recipe_id,
+                {
+                    "gen_params": {
+                        "prompt": "a cat",
+                        "negative_prompt": "blurry",
+                        "steps": 20,
+                    }
+                },
+            )
+        ]
+
+
+async def test_get_recipe_keeps_prompts_without_legacy_ellipsis(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Prompts that do not end with ``...`` are returned untouched."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        recipes_dir = Path(harness.scanner.recipes_dir)
+        recipes_dir.mkdir(parents=True, exist_ok=True)
+        recipe_id = "recipe-clean"
+        gen_params = {
+            "prompt": "a cat..",
+            "negative_prompt": "blurry.",
+            "steps": 20,
+        }
+        harness.scanner.recipes[recipe_id] = {
+            "id": recipe_id,
+            "title": "Clean",
+            "file_path": str(recipes_dir / f"{recipe_id}.png"),
+            "gen_params": dict(gen_params),
+        }
+
+        update_calls: List[Any] = []
+
+        async def record_update(*args: Any, **kwargs: Any) -> bool:
+            update_calls.append((args, kwargs))
+            return True
+
+        monkeypatch.setattr(
+            harness.scanner,
+            "update_recipe_metadata",
+            record_update,
+            raising=False,
+        )
+
+        response = await harness.client.get(f"/api/lm/recipe/{recipe_id}")
+        assert response.status == 200
+        payload = await response.json()
+        assert payload["gen_params"] == gen_params
+        assert update_calls == []
+
+
+async def test_get_recipe_returns_stored_prompt_when_repair_persist_fails(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A failed repair write falls back to the stored value instead of masking it."""
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        recipes_dir = Path(harness.scanner.recipes_dir)
+        recipes_dir.mkdir(parents=True, exist_ok=True)
+        recipe_id = "recipe-failed-repair"
+        harness.scanner.recipes[recipe_id] = {
+            "id": recipe_id,
+            "title": "Legacy",
+            "file_path": str(recipes_dir / f"{recipe_id}.png"),
+            "gen_params": {"prompt": "a cat...", "steps": 20},
+        }
+
+        update_calls: List[Any] = []
+
+        async def failing_update(*args: Any, **kwargs: Any) -> bool:
+            update_calls.append((args, kwargs))
+            return False
+
+        monkeypatch.setattr(
+            harness.scanner,
+            "update_recipe_metadata",
+            failing_update,
+            raising=False,
+        )
+
+        response = await harness.client.get(f"/api/lm/recipe/{recipe_id}")
+        assert response.status == 200
+        payload = await response.json()
+        assert payload["gen_params"]["prompt"] == "a cat..."
+        assert len(update_calls) == 1
+
+
+async def test_reimport_with_extension_payload_uses_payload_path(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A re-import carrying the companion extension's metadata payload must
+    use the payload-based import engine (caller-supplied LoRAs) instead of
+    the legacy CivitAI image URL import, and report loras_count."""
+    provider_calls: list[str | int] = []
+
+    class Provider:
+        async def get_model_version_info(self, model_version_id):
+            provider_calls.append(model_version_id)
+            return {}, None
+
+    async def fake_get_default_metadata_provider():
+        return Provider()
+
+    monkeypatch.setattr(
+        "py.recipes.enrichment.get_default_metadata_provider",
+        fake_get_default_metadata_provider,
+    )
+
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        old_file = harness.tmp_dir / "recipes" / "sub" / "rec-ext.webp"
+        harness.scanner.recipes["rec-ext"] = {
+            "id": "rec-ext",
+            "title": "Old title",
+            "file_path": str(old_file),
+            "tags": ["tag1"],
+            "source_path": "https://civitai.com/images/12345",
+        }
+        harness.civitai.image_info["12345"] = {
+            "id": 12345,
+            "url": "https://image.civitai.com/x/y/original=true/pic.png",
+            "type": "image",
+        }
+        harness.persistence.save_result = SimpleNamespace(
+            payload={"success": True, "recipe_id": "new-rec-ext"}, status=200
+        )
+        # The freshly saved recipe as the scanner would see it (for loras_count).
+        harness.scanner.recipes["new-rec-ext"] = {
+            "id": "new-rec-ext",
+            "loras": [{"file_name": "Painterly"}],
+        }
+
+        resources = [
+            {
+                "type": "lora",
+                "modelId": 20,
+                "modelVersionId": 44,
+                "modelName": "Painterly",
+                "modelVersionName": "v2",
+                "weight": 0.5,
+            },
+        ]
+        # The extension only issues GET requests (per its API convention).
+        response = await harness.client.get(
+            "/api/lm/recipe/rec-ext/reimport",
+            params={
+                "image_url": "https://civitai.com/images/12345",
+                "name": "Extension Recipe",
+                "resources": json.dumps(resources),
+                "gen_params": json.dumps({"prompt": "from extension"}),
+                "base_model": "Flux",
+            },
+        )
+        payload = await response.json()
+
+        assert response.status == 200
+        assert payload["success"] is True
+        assert payload["old_recipe_id"] == "rec-ext"
+        assert payload["recipe_id"] == "new-rec-ext"
+        assert payload["loras_count"] == 1
+
+        save_call = harness.persistence.save_calls[-1]
+        # Caller-supplied payload data wins: name, LoRAs, gen params.
+        assert save_call["name"] == "Extension Recipe"
+        assert save_call["metadata"]["loras"][0]["file_name"] == "Painterly"
+        assert save_call["metadata"]["loras"][0]["weight"] == 0.5
+        assert save_call["metadata"]["gen_params"]["prompt"] == "from extension"
+        # Reimport semantics: original source_path and folder are preserved.
+        assert save_call["metadata"]["source_path"] == "https://civitai.com/images/12345"
+        assert save_call["target_dir"] == str(harness.tmp_dir / "recipes" / "sub")
+        # The old recipe is deleted and user edits carried over.
+        assert harness.persistence.delete_calls == ["rec-ext"]
+        assert harness.persistence.update_calls[-1]["recipe_id"] == "new-rec-ext"
+        assert harness.persistence.update_calls[-1]["updates"]["title"] == "Old title"
+        assert harness.persistence.update_calls[-1]["updates"]["tags"] == ["tag1"]
+
+
+async def test_reimport_with_malformed_payload_falls_back_to_legacy(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Malformed resources JSON must be treated as "no payload": the legacy
+    source-URL import runs and the request still succeeds."""
+    async def fake_get_default_metadata_provider():
+        return SimpleNamespace(get_model_version_info=lambda id: ({}, None))
+
+    monkeypatch.setattr(
+        "py.recipes.enrichment.get_default_metadata_provider",
+        fake_get_default_metadata_provider,
+    )
+
+    async with recipe_harness(monkeypatch, tmp_path) as harness:
+        harness.scanner.recipes["rec-bad"] = {
+            "id": "rec-bad",
+            "title": "Broken payload",
+            "file_path": str(harness.tmp_dir / "recipes" / "rec-bad.webp"),
+            "tags": [],
+            "source_path": "https://civitai.com/images/12345",
+        }
+        harness.civitai.image_info["12345"] = {
+            "id": 12345,
+            "url": "https://image.civitai.com/x/y/original=true/pic.png",
+            "type": "image",
+        }
+        harness.persistence.save_result = SimpleNamespace(
+            payload={"success": True, "recipe_id": "legacy-new"}, status=200
+        )
+        harness.scanner.recipes["legacy-new"] = {"id": "legacy-new", "loras": []}
+
+        response = await harness.client.get(
+            "/api/lm/recipe/rec-bad/reimport",
+            params={
+                "image_url": "https://civitai.com/images/12345",
+                "name": "Ignored Name",
+                "resources": "{not valid json",
+            },
+        )
+        payload = await response.json()
+
+        assert response.status == 200
+        assert payload["success"] is True
+        assert payload["recipe_id"] == "legacy-new"
+        assert payload["loras_count"] == 0
+
+        save_call = harness.persistence.save_calls[-1]
+        # Legacy URL path: the payload name is ignored and the title is
+        # derived from the (empty) metadata, and no caller LoRAs are used.
+        assert save_call["name"] == "Civitai Image 12345"
+        assert save_call["metadata"]["loras"] == []
+        assert save_call["metadata"]["source_path"] == "https://civitai.com/images/12345"
+        assert harness.persistence.delete_calls == ["rec-bad"]
