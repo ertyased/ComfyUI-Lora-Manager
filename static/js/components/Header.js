@@ -19,7 +19,7 @@ export class HeaderManager {
       this.filterManager = null;
       
       // Initialize appropriate managers based on current page
-      if (!['statistics', 'workflow'].includes(this.currentPage)) {
+      if (!['statistics', 'nodes'].includes(this.currentPage)) {
         this.initializeManagers();
       }
       
@@ -33,7 +33,7 @@ export class HeaderManager {
       if (path.includes('/checkpoints')) return 'checkpoints';
       if (path.includes('/embeddings')) return 'embeddings';
       if (path.includes('/statistics')) return 'statistics';
-      if (path.includes('/workflow')) return 'workflow';
+      if (path.includes('/nodes')) return 'nodes';
       if (path.includes('/loras')) return 'loras';
       return 'unknown';
     }
@@ -340,7 +340,7 @@ export class HeaderManager {
       const searchInput = headerSearch?.querySelector('#searchInput');
       const searchButtons = headerSearch?.querySelectorAll('button');
 
-      if (['statistics', 'workflow'].includes(this.currentPage) && headerSearch) {
+      if (['statistics', 'nodes'].includes(this.currentPage) && headerSearch) {
         headerSearch.classList.add('disabled');
         if (searchInput) {
           searchInput.disabled = true;

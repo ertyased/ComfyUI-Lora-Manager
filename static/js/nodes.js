@@ -1,7 +1,7 @@
 import { appCore } from './core.js';
-import { initWorkflowLoras } from './components/WorkflowLoras.js';
+import { initNodeLoras } from './components/NodeLoras.js';
 
 document.addEventListener('DOMContentLoaded', async () => {
     await appCore.initialize();
-    initWorkflowLoras(document.getElementById('workflowLoras'));
+    initNodeLoras(document.getElementById('nodeLoras'));
 });

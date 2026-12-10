@@ -206,7 +206,7 @@
     "header": {
         "appTitle": "מנהל LoRA",
         "navigation": {
-            "workflow": "Workflow",
+            "nodes": "Nodes",
             "loras": "LoRAs",
             "recipes": "מתכונים",
             "checkpoints": "Checkpoints",
@@ -1720,7 +1720,7 @@
             "keepOne": "שמור רק גרסה אחת (רצוי עם מטא-דאטה/תצוגות מקדימות טובות יותר) ומחק בבטחה את האחרות."
         }
     },
-    "workflowPanel": {
+    "nodesPanel": {
         "title": "[TODO: Translate] Loaded in workflow",
         "noNodes": "[TODO: Translate] No Lora Manager LoRA nodes found. Open your workflow in ComfyUI.",
         "emptyNode": "[TODO: Translate] No LoRAs in this node",

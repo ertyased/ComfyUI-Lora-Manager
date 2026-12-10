@@ -206,7 +206,7 @@
     "header": {
         "appTitle": "LoRA Manager",
         "navigation": {
-            "workflow": "Workflow",
+            "nodes": "Nodes",
             "loras": "LoRAs",
             "recipes": "Rezepte",
             "checkpoints": "Checkpoints",
@@ -1720,7 +1720,7 @@
             "keepOne": "Behalten Sie nur eine Version (vorzugsweise mit besseren Metadaten/Vorschauen) und löschen Sie die anderen sicher."
         }
     },
-    "workflowPanel": {
+    "nodesPanel": {
         "title": "[TODO: Translate] Loaded in workflow",
         "noNodes": "[TODO: Translate] No Lora Manager LoRA nodes found. Open your workflow in ComfyUI.",
         "emptyNode": "[TODO: Translate] No LoRAs in this node",

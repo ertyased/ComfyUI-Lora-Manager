@@ -206,7 +206,7 @@
     "header": {
         "appTitle": "LoRA 管理器",
         "navigation": {
-            "workflow": "Workflow",
+            "nodes": "Nodes",
             "loras": "LoRA",
             "recipes": "配方",
             "checkpoints": "Checkpoint",
@@ -1720,7 +1720,7 @@
             "keepOne": "只保留一个版本（建议保留元数据/预览更好的），安全删除其他版本。"
         }
     },
-    "workflowPanel": {
+    "nodesPanel": {
         "title": "[TODO: Translate] Loaded in workflow",
         "noNodes": "[TODO: Translate] No Lora Manager LoRA nodes found. Open your workflow in ComfyUI.",
         "emptyNode": "[TODO: Translate] No LoRAs in this node",

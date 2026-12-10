@@ -1,17 +1,17 @@
-.workflow-loras {
+.node-loras {
     padding-top: var(--space-2);
     color: var(--text-color);
 }
 
-.workflow-loras-adder {
+.node-loras-adder {
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-1);
     margin-top: var(--space-2);
 }
 
-.workflow-loras-target,
-.workflow-loras-search {
+.node-loras-target,
+.node-loras-search {
     padding: 8px;
     background: var(--card-bg);
     border: 1px solid var(--border-color);
@@ -19,12 +19,12 @@
     color: var(--text-color);
 }
 
-.workflow-loras-search {
+.node-loras-search {
     flex: 1;
     min-width: 240px;
 }
 
-.workflow-loras-results {
+.node-loras-results {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
     /* Keep rows at card height instead of squeezing them into max-height */
@@ -35,11 +35,11 @@
     overflow-y: auto;
 }
 
-.workflow-loras-results:empty {
+.node-loras-results:empty {
     display: none;
 }
 
-.workflow-loras-card {
+.node-loras-card {
     position: relative;
     background: var(--card-bg);
     border: 1px solid var(--border-color);
@@ -47,11 +47,11 @@
     overflow: hidden;
 }
 
-.workflow-loras-card:hover {
+.node-loras-card:hover {
     border-color: var(--lora-accent);
 }
 
-.workflow-loras-open {
+.node-loras-open {
     display: flex;
     flex-direction: column;
     width: 100%;
@@ -63,50 +63,50 @@
     cursor: pointer;
 }
 
-.workflow-loras-preview {
+.node-loras-preview {
     display: block;
     width: 100%;
     aspect-ratio: 896 / 1152;
     overflow: hidden;
 }
 
-.workflow-loras-preview img,
-.workflow-loras-preview video {
+.node-loras-preview img,
+.node-loras-preview video {
     width: 100%;
     height: 100%;
     object-fit: cover;
 }
 
 /* The model modal has no picture of the model itself; fit the whole preview */
-.workflow-loras-modal-preview {
+.node-loras-modal-preview {
     aspect-ratio: auto;
     flex-shrink: 0;
     height: 420px;
     margin-bottom: var(--space-2);
 }
 
-.workflow-loras-modal-preview img,
-.workflow-loras-modal-preview video {
+.node-loras-modal-preview img,
+.node-loras-modal-preview video {
     object-fit: contain;
 }
 
-.workflow-loras-preview .blurred {
+.node-loras-preview .blurred {
     filter: blur(24px);
 }
 
-.workflow-loras-card-name,
-.workflow-loras-card-base {
+.node-loras-card-name,
+.node-loras-card-base {
     padding: 4px 8px 0;
     overflow-wrap: anywhere;
 }
 
-.workflow-loras-card-base {
+.node-loras-card-base {
     padding-bottom: 6px;
     font-size: 0.8em;
     opacity: 0.7;
 }
 
-.workflow-loras-add {
+.node-loras-add {
     position: absolute;
     top: 6px;
     right: 6px;
@@ -119,13 +119,13 @@
     cursor: pointer;
 }
 
-.workflow-loras-add:disabled {
+.node-loras-add:disabled {
     background: var(--card-bg);
     color: var(--text-color);
     cursor: default;
 }
 
-.workflow-loras-body {
+.node-loras-body {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
     align-items: start;
@@ -133,32 +133,32 @@
     margin-top: var(--space-2);
 }
 
-.workflow-loras-node {
+.node-loras-node {
     padding: var(--space-2);
     background: var(--card-bg);
     border: 1px solid var(--border-color);
     border-radius: var(--border-radius-base);
 }
 
-.workflow-loras-node h4 {
+.node-loras-node h4 {
     margin: 0 0 var(--space-1);
 }
 
-.workflow-loras-row {
+.node-loras-row {
     display: flex;
     align-items: center;
     gap: var(--space-1);
     padding: 4px 0;
 }
 
-.workflow-loras-words {
+.node-loras-words {
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
     margin-bottom: 4px;
 }
 
-.workflow-loras-word {
+.node-loras-word {
     max-width: 100%;
     padding: 2px 8px;
     overflow: hidden;
@@ -172,16 +172,16 @@
     cursor: pointer;
 }
 
-.workflow-loras-word:hover {
+.node-loras-word:hover {
     border-color: var(--lora-accent);
 }
 
-.workflow-loras-node.inactive,
-.workflow-loras-row.inactive .workflow-loras-name {
+.node-loras-node.inactive,
+.node-loras-row.inactive .node-loras-name {
     opacity: 0.5;
 }
 
-.workflow-loras-name {
+.node-loras-name {
     display: flex;
     flex: 1;
     align-items: center;
@@ -195,14 +195,14 @@
     cursor: pointer;
 }
 
-.workflow-loras-name > span:last-child {
+.node-loras-name > span:last-child {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
 /* Keeps its size while the preview is being looked up */
-.workflow-loras-thumb {
+.node-loras-thumb {
     flex-shrink: 0;
     width: 40px;
     height: 52px;
@@ -211,19 +211,19 @@
     background: var(--border-color);
 }
 
-.workflow-loras-thumb .workflow-loras-preview {
+.node-loras-thumb .node-loras-preview {
     height: 100%;
 }
 
-.workflow-loras-thumb .blurred {
+.node-loras-thumb .blurred {
     filter: blur(6px);
 }
 
-.workflow-loras-name:hover {
+.node-loras-name:hover {
     color: var(--lora-accent);
 }
 
-.workflow-loras-strength {
+.node-loras-strength {
     width: 70px;
     background: var(--card-bg);
     border: 1px solid var(--border-color);
@@ -231,7 +231,7 @@
     color: var(--text-color);
 }
 
-.workflow-loras-remove {
+.node-loras-remove {
     background: none;
     border: none;
     color: var(--text-color);

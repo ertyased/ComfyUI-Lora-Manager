@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block title %}{{ t('nodesPanel.title') }} - {{ t('header.appTitle') }}{% endblock %}
+{% block page_id %}nodes{% endblock %}
+
+{% block content %}
+    <div id="nodeLoras" class="node-loras">
+        <h2>{{ t('nodesPanel.title') }}</h2>
+    </div>
+{% endblock %}
+
+{% block main_script %}
+<script type="module" src="/loras_static/js/nodes.js?v={{ version }}"></script>
+{% endblock %}

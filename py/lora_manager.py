@@ -24,7 +24,7 @@ from .services.model_service_factory import (
 from .routes.recipe_routes import RecipeRoutes
 from .routes.stats_routes import StatsRoutes
 from .routes.update_routes import UpdateRoutes
-from .routes.workflow_routes import WorkflowRoutes
+from .routes.nodes_page_routes import NodesPageRoutes
 from .routes.misc_routes import MiscRoutes
 from .routes.pending_delete_routes import PendingDeleteRoutes
 from .routes.preview_routes import PreviewRoutes
@@ -170,7 +170,7 @@ class LoraManager:
         # Setup non-model-specific routes
         stats_routes = StatsRoutes()
         stats_routes.setup_routes(app)
-        WorkflowRoutes().setup_routes(app)
+        NodesPageRoutes().setup_routes(app)
         RecipeRoutes.setup_routes(app)
         UpdateRoutes.setup_routes(app)
         MiscRoutes.setup_routes(app)

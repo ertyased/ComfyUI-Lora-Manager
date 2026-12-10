@@ -17,8 +17,8 @@
       {% set current_page = 'embeddings' %}
       {% elif current_path.startswith('/statistics') %}
       {% set current_page = 'statistics' %}
-      {% elif current_path.startswith('/workflow') %}
-      {% set current_page = 'workflow' %}
+      {% elif current_path.startswith('/nodes') %}
+      {% set current_page = 'nodes' %}
       {% else %}
       {% set current_page = 'loras' %}
       {% endif %}
@@ -38,9 +38,9 @@
           id="embeddingsNavItem">
           <i class="fas fa-code"></i> <span>{{ t('header.navigation.embeddings') }}</span>
         </a>
-        <a href="/workflow" class="nav-item{% if current_path.startswith('/workflow') %} active{% endif %}"
-          id="workflowNavItem">
-          <i class="fas fa-plug"></i> <span>{{ t('header.navigation.workflow') }}</span>
+        <a href="/nodes" class="nav-item{% if current_path.startswith('/nodes') %} active{% endif %}"
+          id="nodesNavItem">
+          <i class="fas fa-plug"></i> <span>{{ t('header.navigation.nodes') }}</span>
         </a>
         <a href="/statistics" class="nav-item{% if current_path.startswith('/statistics') %} active{% endif %}"
           id="statisticsNavItem">
@@ -50,7 +50,7 @@
     </div>
 
     <!-- Center section: Search -->
-    {% set search_disabled = current_page in ('statistics', 'workflow') %}
+    {% set search_disabled = current_page in ('statistics', 'nodes') %}
     {% set search_placeholder_key = 'header.search.notAvailable' if search_disabled else 'header.search.placeholder' %}
     {% set header_search_class = 'header-search disabled' if search_disabled else 'header-search' %}
     <div class="{{ header_search_class }}" id="headerSearch">

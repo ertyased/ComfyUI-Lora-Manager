@@ -11,7 +11,7 @@ const SEARCH_DELAY_MS = 200;
 const SEARCH_LIMIT = 20;
 const NO_PREVIEW = '/loras_static/images/no-preview.png';
 
-const t = (key, fallback) => translate(`workflowPanel.${key}`, {}, fallback);
+const t = (key, fallback) => translate(`nodesPanel.${key}`, {}, fallback);
 
 function el(tag, className, props = {}) {
     return Object.assign(document.createElement(tag), { className, ...props });
@@ -59,7 +59,7 @@ function createModelOpener(onChange) {
         await showModelModal(item, 'loras');
 
         const preview = renderPreview(item);
-        preview.classList.add('workflow-loras-modal-preview');
+        preview.classList.add('node-loras-modal-preview');
         const video = preview.querySelector('video');
         if (video) video.autoplay = true;
         document.querySelector('#modelModal .info-grid').before(preview);
@@ -82,32 +82,32 @@ function renderPreview(item) {
         'blurred',
         Boolean(settings.blur_mature_content) && item.preview_nsfw_level >= getMatureBlurThreshold(settings),
     );
-    const frame = el('span', 'workflow-loras-preview');
+    const frame = el('span', 'node-loras-preview');
     frame.append(media);
     return frame;
 }
 
-export function initWorkflowLoras(root) {
+export function initNodeLoras(root) {
     // After an edit in the model modal: drop cached models and redraw on the next poll
     const openModel = createModelOpener(() => {
         library.clear();
         rendered = null;
     });
-    const body = el('div', 'workflow-loras-body');
-    const target = el('select', 'workflow-loras-target', { title: t('targetNode', 'Node to add to'), hidden: true });
-    const search = el('input', 'workflow-loras-search', {
+    const body = el('div', 'node-loras-body');
+    const target = el('select', 'node-loras-target', { title: t('targetNode', 'Node to add to'), hidden: true });
+    const search = el('input', 'node-loras-search', {
         type: 'search',
         placeholder: t('search', 'Search a LoRA to add'),
     });
-    const baseFilter = el('select', 'workflow-loras-target', { title: t('baseModel', 'Base model') });
+    const baseFilter = el('select', 'node-loras-target', { title: t('baseModel', 'Base model') });
     const nodeOption = new Option(t('baseAsNode', 'Same as in node'), 'node');
     baseFilter.append(nodeOption, new Option(t('baseAll', 'All base models'), ''));
     fetch('/api/lm/loras/base-models?limit=100')
         .then((response) => response.json())
         .then((data) => baseFilter.append(...(data.base_models ?? []).map(({ name }) => new Option(name))))
         .catch((error) => console.error('Failed to read base models:', error));
-    const results = el('div', 'workflow-loras-results');
-    const adder = el('div', 'workflow-loras-adder', { hidden: true });
+    const results = el('div', 'node-loras-results');
+    const adder = el('div', 'node-loras-adder', { hidden: true });
     adder.append(target, baseFilter, search, results);
     root.append(adder, body);
 
@@ -149,7 +149,7 @@ export function initWorkflowLoras(root) {
             body: JSON.stringify({ ...payload, node_ids: [{ node_id: node.id, graph_id: node.graph_id }] }),
         });
         if (!response.ok) {
-            showToast('workflowPanel.failed', {}, 'error');
+            showToast('nodesPanel.failed', {}, 'error');
         }
         clearTimeout(timer);
         timer = setTimeout(refresh, APPLY_DELAY_MS);
@@ -192,28 +192,28 @@ export function initWorkflowLoras(root) {
     async function openByName(name) {
         const item = await findByName(name);
         if (!item) {
-            showToast('workflowPanel.notFound', {}, 'warning');
+            showToast('nodesPanel.notFound', {}, 'warning');
             return;
         }
         await openModel(item);
     }
 
     function renderCard(item, present) {
-        const open = el('button', 'workflow-loras-open', { type: 'button', title: itemName(item) });
+        const open = el('button', 'node-loras-open', { type: 'button', title: itemName(item) });
         open.append(
             renderPreview(item),
-            el('span', 'workflow-loras-card-name', { textContent: item.model_name }),
-            el('span', 'workflow-loras-card-base', { textContent: item.base_model }),
+            el('span', 'node-loras-card-name', { textContent: item.model_name }),
+            el('span', 'node-loras-card-base', { textContent: item.base_model }),
         );
         open.addEventListener('click', () => openModel(item));
 
-        const addButton = el('button', 'workflow-loras-add', { type: 'button', title: t('add', 'Add to node') });
+        const addButton = el('button', 'node-loras-add', { type: 'button', title: t('add', 'Add to node') });
         // The node stores either the folder path or the bare file name
         addButton.disabled = present.has(itemName(item)) || present.has(item.file_name);
         addButton.append(el('i', addButton.disabled ? 'fas fa-check' : 'fas fa-plus'));
         addButton.addEventListener('click', () => add(item));
 
-        const card = el('div', 'workflow-loras-card');
+        const card = el('div', 'node-loras-card');
         card.append(open, addButton);
         return card;
     }
@@ -268,7 +268,7 @@ export function initWorkflowLoras(root) {
     baseFilter.addEventListener('change', runSearch);
 
     function renderLora(node, lora) {
-        const row = el('div', 'workflow-loras-row');
+        const row = el('div', 'node-loras-row');
         row.classList.toggle('inactive', !lora.active);
 
         const active = el('input', '', {
@@ -278,7 +278,7 @@ export function initWorkflowLoras(root) {
         });
         active.addEventListener('change', () => edit(node, { name: lora.name, active: active.checked }));
 
-        const strength = el('input', 'workflow-loras-strength', {
+        const strength = el('input', 'node-loras-strength', {
             type: 'number',
             step: '0.05',
             value: lora.strength,
@@ -289,15 +289,15 @@ export function initWorkflowLoras(root) {
             edit(node, { name: lora.name, strength: Number(strength.value) });
         });
 
-        const remove = el('button', 'workflow-loras-remove', {
+        const remove = el('button', 'node-loras-remove', {
             type: 'button',
             title: t('remove', 'Remove from node'),
         });
         remove.append(el('i', 'fas fa-times'));
         remove.addEventListener('click', () => edit(node, { name: lora.name, remove: true }));
 
-        const name = el('button', 'workflow-loras-name', { type: 'button', title: lora.name });
-        const thumb = el('span', 'workflow-loras-thumb');
+        const name = el('button', 'node-loras-name', { type: 'button', title: lora.name });
+        const thumb = el('span', 'node-loras-thumb');
         name.append(thumb, el('span', '', { textContent: lora.name }));
         findByName(lora.name).then((item) => {
             if (item) thumb.append(renderPreview(item));
@@ -306,18 +306,18 @@ export function initWorkflowLoras(root) {
 
         row.append(active, name, strength, remove);
 
-        const words = el('div', 'workflow-loras-words');
+        const words = el('div', 'node-loras-words');
         findByName(lora.name).then((item) => {
             words.append(...(item?.civitai?.trainedWords ?? []).map(renderWord));
         });
 
-        const entry = el('div', 'workflow-loras-entry');
+        const entry = el('div', 'node-loras-entry');
         entry.append(row, words);
         return entry;
     }
 
     function renderWord(word) {
-        const button = el('button', 'workflow-loras-word', {
+        const button = el('button', 'node-loras-word', {
             type: 'button',
             textContent: word,
             title: `${t('copyWord', 'Copy trigger word')}: ${word}`,
@@ -327,7 +327,7 @@ export function initWorkflowLoras(root) {
     }
 
     function renderNode(node) {
-        const section = el('section', 'workflow-loras-node');
+        const section = el('section', 'node-loras-node');
         const heading = el('h4', '', { textContent: nodeLabel(node) });
         // ComfyUI node mode: 2 = muted, 4 = bypassed
         if (node.mode === 2 || node.mode === 4) {
@@ -348,7 +348,7 @@ export function initWorkflowLoras(root) {
     function render(latest) {
         const snapshot = JSON.stringify(latest);
         // Do not replace a field the user is typing in
-        if (snapshot === rendered || body.querySelector('.workflow-loras-strength:focus')) return;
+        if (snapshot === rendered || body.querySelector('.node-loras-strength:focus')) return;
         rendered = snapshot;
         nodes = latest;
 
