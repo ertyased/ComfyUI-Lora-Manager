@@ -223,36 +223,59 @@ function isWidgetInputConnected(node, widgetName) {
 
 function getNodeLoras(node) {
     const widget = node.widgets?.find((w) => w?.name === "loras");
-    return (widget?.value ?? []).map(({ name, strength, active }) => ({
+    return (widget?.value ?? []).map(({ name, strength, clipStrength, active, expanded }) => ({
         name,
         strength: Number(strength),
+        clipStrength: Number(clipStrength ?? strength),
         active: active !== false,
+        expanded: Boolean(expanded),
     }));
 }
+
+const roundStrength = (value) => Math.round(value * 100) / 100;
 
 /**
  * Apply a single change from the LoRA Manager page to the current widget value,
  * so edits made in ComfyUI since the page last polled are not overwritten.
+ * Steps are added here for the same reason: quick repeated clicks must add up.
  */
-function editNodeLora(node, { name, remove, active, strength }) {
+function editNodeLora(node, change) {
     const widget = node.widgets?.find((w) => w?.name === "loras");
     if (!widget) {
         console.warn("LoRA Manager: node has no loras widget", node.id);
         return;
     }
 
-    const loras = widget.value.flatMap((lora) => {
-        if (lora.name !== name) return [lora];
-        if (remove) return [];
-        const next = { ...lora };
-        if (active !== undefined) next.active = active;
-        if (strength !== undefined) {
-            next.strength = strength;
-            // A collapsed entry keeps CLIP strength equal to model strength
-            if (!lora.expanded) next.clipStrength = strength;
+    const { name, all, remove, active, restore } = change;
+    const resolve = (value, step, current) =>
+        step === undefined ? value : roundStrength(Number(current) + step);
+
+    let loras;
+    if (restore) {
+        loras = [...widget.value];
+        for (const { index, lora } of restore) {
+            if (!loras.some((entry) => entry.name === lora.name)) loras.splice(index, 0, lora);
         }
-        return [next];
-    });
+    } else {
+        loras = widget.value.flatMap((lora) => {
+            if (!all && lora.name !== name) return [lora];
+            if (remove) return [];
+            const next = { ...lora };
+            if (active !== undefined) next.active = active;
+            const strength = resolve(change.strength, change.strengthStep, lora.strength);
+            if (strength !== undefined) {
+                next.strength = strength;
+                // A collapsed entry keeps CLIP strength equal to model strength
+                if (!lora.expanded) next.clipStrength = strength;
+            }
+            const clip = resolve(change.clipStrength, change.clipStep, lora.clipStrength ?? lora.strength);
+            if (clip !== undefined) {
+                next.clipStrength = clip;
+                next.expanded = clip !== Number(next.strength);
+            }
+            return [next];
+        });
+    }
 
     widget.value = loras;
     widget.callback?.(widget.value);

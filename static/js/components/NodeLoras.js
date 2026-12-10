@@ -9,6 +9,9 @@ const POLL_MS = 2000;
 const APPLY_DELAY_MS = 200;
 const SEARCH_DELAY_MS = 200;
 const SEARCH_LIMIT = 20;
+const STRENGTH_STEP = 0.05;
+// This node has no CLIP input
+const MODEL_ONLY_CLASS = 'WanVideo Lora Select (LoraManager)';
 const NO_PREVIEW = '/loras_static/images/no-preview.png';
 
 const t = (key, fallback) => translate(`nodesPanel.${key}`, {}, fallback);
@@ -109,13 +112,16 @@ export function initNodeLoras(root) {
     const results = el('div', 'node-loras-results');
     const adder = el('div', 'node-loras-adder', { hidden: true });
     adder.append(target, baseFilter, search, results);
-    root.append(adder, body);
+    const undoBar = el('div', 'node-loras-undo', { hidden: true });
+    root.append(adder, undoBar, body);
 
     let timer = null;
     let rendered = null;
     let nodes = [];
     let found = [];
     let searchTimer = null;
+    // Removals that can still be undone, newest last
+    const removed = [];
     let searchId = 0;
     // Base models of the LoRAs already in the target node
     let nodeBases = [];
@@ -153,9 +159,69 @@ export function initNodeLoras(root) {
         }
         clearTimeout(timer);
         timer = setTimeout(refresh, APPLY_DELAY_MS);
+        return response.ok;
     }
 
     const edit = (node, change) => send('/api/lm/update-node-widget', node, { action: 'edit_lora', value: change });
+
+    // Remove the named LoRA, or every LoRA of the node when no name is given
+    async function removeLoras(node, name) {
+        const restore = (node.capabilities.loras ?? [])
+            .map((lora, index) => ({ index, lora }))
+            .filter(({ lora }) => name === undefined || lora.name === name);
+        if (await edit(node, name === undefined ? { all: true, remove: true } : { name, remove: true })) {
+            removed.push({ node, restore });
+            renderUndo();
+        }
+    }
+
+    function renderUndo() {
+        const last = removed.at(-1);
+        undoBar.hidden = !last;
+        if (!last) return;
+
+        const names = last.restore.map(({ lora }) => lora.name).join(', ');
+        const undo = el('button', 'node-loras-action node-loras-undo-button', { type: 'button', textContent: t('undo', 'Undo') });
+        undo.addEventListener('click', async () => {
+            if (!await edit(last.node, { restore: last.restore })) return;
+            removed.pop();
+            renderUndo();
+        });
+        const dismiss = el('button', 'node-loras-action', { type: 'button', title: t('dismiss', 'Dismiss') });
+        dismiss.append(el('i', 'fas fa-times'));
+        dismiss.addEventListener('click', () => {
+            removed.length = 0;
+            renderUndo();
+        });
+        undoBar.replaceChildren(
+            el('span', '', { textContent: `${t('removed', 'Removed')}: ${names}`, title: names }),
+            undo,
+            dismiss,
+        );
+    }
+
+    function renderStepper(node, lora, label, value, key, stepKey) {
+        const input = el('input', 'node-loras-strength', { type: 'number', step: String(STRENGTH_STEP), value, title: label });
+        input.addEventListener('change', () => {
+            if (input.value === '') return;
+            edit(node, { name: lora.name, [key]: Number(input.value) });
+        });
+
+        const button = (sign, text, hint) => {
+            const step = el('button', 'node-loras-step', { type: 'button', textContent: text, title: `${label}: ${hint}` });
+            step.addEventListener('click', () => edit(node, { name: lora.name, [stepKey]: sign * STRENGTH_STEP }));
+            return step;
+        };
+
+        const stepper = el('span', 'node-loras-stepper');
+        stepper.append(
+            el('span', '', { textContent: label }),
+            button(-1, '−', t('decrease', 'Decrease')),
+            input,
+            button(1, '+', t('increase', 'Increase')),
+        );
+        return stepper;
+    }
 
     async function add(item) {
         const node = targetNode();
@@ -278,23 +344,18 @@ export function initNodeLoras(root) {
         });
         active.addEventListener('change', () => edit(node, { name: lora.name, active: active.checked }));
 
-        const strength = el('input', 'node-loras-strength', {
-            type: 'number',
-            step: '0.05',
-            value: lora.strength,
-            title: t('strength', 'Strength'),
-        });
-        strength.addEventListener('change', () => {
-            if (strength.value === '') return;
-            edit(node, { name: lora.name, strength: Number(strength.value) });
-        });
-
         const remove = el('button', 'node-loras-remove', {
             type: 'button',
             title: t('remove', 'Remove from node'),
         });
         remove.append(el('i', 'fas fa-times'));
-        remove.addEventListener('click', () => edit(node, { name: lora.name, remove: true }));
+        remove.addEventListener('click', () => removeLoras(node, lora.name));
+
+        const strengths = el('div', 'node-loras-strengths');
+        strengths.append(renderStepper(node, lora, t('strength', 'Strength'), lora.strength, 'strength', 'strengthStep'));
+        if (node.comfy_class !== MODEL_ONLY_CLASS) {
+            strengths.append(renderStepper(node, lora, 'CLIP', lora.clipStrength, 'clipStrength', 'clipStep'));
+        }
 
         const name = el('button', 'node-loras-name', { type: 'button', title: lora.name });
         const thumb = el('span', 'node-loras-thumb');
@@ -304,7 +365,7 @@ export function initNodeLoras(root) {
         });
         name.addEventListener('click', () => openByName(lora.name));
 
-        row.append(active, name, strength, remove);
+        row.append(active, name, remove);
 
         const words = el('div', 'node-loras-words');
         findByName(lora.name).then((item) => {
@@ -312,7 +373,7 @@ export function initNodeLoras(root) {
         });
 
         const entry = el('div', 'node-loras-entry');
-        entry.append(row, words);
+        entry.append(row, strengths, words);
         return entry;
     }
 
@@ -324,6 +385,21 @@ export function initNodeLoras(root) {
         });
         button.addEventListener('click', () => copyToClipboard(word));
         return button;
+    }
+
+    function renderNodeActions(node, loras) {
+        const anyActive = loras.some((lora) => lora.active);
+        const toggleAll = el('button', 'node-loras-action node-loras-toggle-all', {
+            type: 'button',
+            textContent: anyActive ? t('disableAll', 'Disable all') : t('enableAll', 'Enable all'),
+        });
+        toggleAll.addEventListener('click', () => edit(node, { all: true, active: !anyActive }));
+        const clear = el('button', 'node-loras-action node-loras-clear', { type: 'button', textContent: t('clear', 'Clear') });
+        clear.addEventListener('click', () => removeLoras(node));
+
+        const actions = el('div', 'node-loras-actions');
+        actions.append(toggleAll, clear);
+        return actions;
     }
 
     function renderNode(node) {
@@ -340,7 +416,7 @@ export function initNodeLoras(root) {
         if (loras.length === 0) {
             section.append(el('p', '', { textContent: t('emptyNode', 'No LoRAs in this node') }));
         } else {
-            section.append(...loras.map((lora) => renderLora(node, lora)));
+            section.append(renderNodeActions(node, loras), ...loras.map((lora) => renderLora(node, lora)));
         }
         return section;
     }

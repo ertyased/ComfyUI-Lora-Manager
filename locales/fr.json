@@ -2758,7 +2758,15 @@
         "baseModel": "[TODO: Translate] Base model",
         "baseAsNode": "[TODO: Translate] Same as in node",
         "baseAll": "[TODO: Translate] All base models",
-        "copyWord": "[TODO: Translate] Copy trigger word"
+        "copyWord": "[TODO: Translate] Copy trigger word",
+        "undo": "[TODO: Translate] Undo",
+        "removed": "[TODO: Translate] Removed",
+        "dismiss": "[TODO: Translate] Dismiss",
+        "disableAll": "[TODO: Translate] Disable all",
+        "enableAll": "[TODO: Translate] Enable all",
+        "clear": "[TODO: Translate] Clear",
+        "decrease": "[TODO: Translate] Decrease",
+        "increase": "[TODO: Translate] Increase"
     },
     "uiHelpers": {
         "clipboard": {

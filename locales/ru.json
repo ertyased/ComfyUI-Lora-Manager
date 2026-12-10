@@ -2758,7 +2758,15 @@
         "baseModel": "Базовая модель",
         "baseAsNode": "Как в ноде",
         "baseAll": "Все базовые модели",
-        "copyWord": "Копировать триггерное слово"
+        "copyWord": "Копировать триггерное слово",
+        "undo": "Отменить",
+        "removed": "Убрано",
+        "dismiss": "Скрыть",
+        "disableAll": "Выключить все",
+        "enableAll": "Включить все",
+        "clear": "Очистить",
+        "decrease": "Уменьшить",
+        "increase": "Увеличить"
     },
     "uiHelpers": {
         "clipboard": {

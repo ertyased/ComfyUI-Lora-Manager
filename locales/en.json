@@ -2758,7 +2758,15 @@
     "baseModel": "Base model",
     "baseAsNode": "Same as in node",
     "baseAll": "All base models",
-    "copyWord": "Copy trigger word"
+    "copyWord": "Copy trigger word",
+    "undo": "Undo",
+    "removed": "Removed",
+    "dismiss": "Dismiss",
+    "disableAll": "Disable all",
+    "enableAll": "Enable all",
+    "clear": "Clear",
+    "decrease": "Decrease",
+    "increase": "Increase"
   },
   "uiHelpers": {
     "clipboard": {

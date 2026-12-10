@@ -223,8 +223,74 @@
     color: var(--lora-accent);
 }
 
+.node-loras-strengths {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-bottom: 4px;
+}
+
+.node-loras-stepper {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.85em;
+}
+
+.node-loras-step {
+    width: 24px;
+    height: 24px;
+    background: none;
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius-base);
+    color: var(--text-color);
+    cursor: pointer;
+}
+
+.node-loras-actions {
+    display: flex;
+    gap: var(--space-1);
+    margin-bottom: 4px;
+}
+
+.node-loras-action {
+    padding: 2px 8px;
+    background: none;
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius-base);
+    color: var(--text-color);
+    cursor: pointer;
+}
+
+.node-loras-step:hover,
+.node-loras-action:hover {
+    border-color: var(--lora-accent);
+}
+
+.node-loras-undo {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    margin-top: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    background: var(--card-bg);
+    border: 1px solid var(--lora-accent);
+    border-radius: var(--border-radius-base);
+}
+
+.node-loras-undo[hidden] {
+    display: none;
+}
+
+.node-loras-undo > span {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .node-loras-strength {
-    width: 70px;
+    width: 64px;
     background: var(--card-bg);
     border: 1px solid var(--border-color);
     border-radius: var(--border-radius-base);
